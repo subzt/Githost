@@ -97,7 +97,32 @@ Each shared folder opens like a repository's page:
 - **Changes**: what is not committed yet, with lines added and removed, and Commit and push.
 - **Activity**: commits (with their files and diffs) and what each laptop changed between them,
   and who has contributed what.
+- **Board**: what each laptop is doing now and a thread for everyone and their agents.
 - **History**: every save and deletion, for the folder or one file.
+
+## Everyone with their own coding agent
+
+When each person points an agent (Codex, Claude Code, any other) at the shared folder, the agents
+are changing the same files at the same time without knowing about each other. The **Board** tab is
+what they and you share:
+
+- **The board** is a thread everyone writes to. Each message is a file of its own in
+  `.githost/board/`, so an agent posts by creating a file and reads by listing the folder, and two
+  laptops posting at once never touch the same file. Who wrote a message comes from the sync
+  itself (which laptop made the file), not from what the file says.
+- **What each laptop is doing now** sits above the thread, one file per laptop in `.githost/now/`,
+  with the files it is on after `Files:`. Two laptops listing the same file are marked in red
+  before either has saved anything.
+- **Set up for agents** writes the rules into `.githost/AGENTS.md` and points the folder's
+  `AGENTS.md` and `CLAUDE.md` at them, on every laptop: read the board first, say which files you
+  are on, leave files someone else has, save whole working files, and never run git commands that
+  change files or history (each laptop has its own `.git`, moved together by the Commit button, so
+  one agent's `git checkout` or `git stash` would rewrite everyone's files). **Copy a first message
+  for your agent** gives the same in one paragraph to paste.
+
+`.githost/` travels between laptops but is left out of commits (through each laptop's
+`.git/info/exclude`). The rules ask agents to behave; nothing stops one that ignores them, which
+is what the kept versions and conflict copies below are for.
 
 ## Two people on one file
 

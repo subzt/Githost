@@ -153,6 +153,23 @@ try:
     check("a file's text can be read in the window", get(PA, f"/api/file?f={fid}&path=sub/deep.txt").get("text") == "x\n")
     check("nothing outside the folder can be read", "error" in get(PA, f"/api/file?f={fid}&path=../a.log"))
 
+    # The board: a message posted in one window, one written as a file (as an agent would), and
+    # what each laptop is doing now, all reach the other with the right name on them.
+    post(PA, "/api/board/post", {"f": fid, "text": "Starting on the login form"})
+    os.makedirs(os.path.join(B, ".githost", "board"), exist_ok=True)
+    write(os.path.join(B, ".githost", "board", "agent-note-1.md"), "Beta's agent: I need src/auth.ts when you are done\n")
+    post(PB, "/api/board/now", {"f": fid, "text": "Doing: tests\nFiles: sub/deep.txt"})
+    settle()
+    time.sleep(2)
+    bd = get(PA, f"/api/board?f={fid}")
+    said = [(m["who"], m["text"][:14]) for m in bd["messages"]]
+    check("board messages from a window and from a file reach the other, with who wrote them", ("Alpha", "Starting on th") in said and ("Beta", "Beta's agent: ") in said, str(said))
+    check("what each laptop is doing now is shown", [(x["who"], "Files: sub/deep.txt" in x["text"]) for x in bd["now"]] == [("Beta", True)], str(bd["now"]))
+    post(PA, "/api/board/setup", {"f": fid})
+    t = settle()
+    check("the rules for agents reach every laptop", bool(t) and "githost:begin" in t.get("AGENTS.md", b"").decode() and "githost:begin" in t.get("CLAUDE.md", b"").decode() and b"Never run `git commit`" in t.get(".githost/AGENTS.md", b""))
+    check("the board is not listed among the project's files", not any(e["p"].startswith(".githost") for e in get(PA, f"/api/tree?f={fid}&seq=")["entries"]))
+
     n = get(PA, f"/api/history?f={fid}&path=")["total"]
     stop("a")
     time.sleep(1)

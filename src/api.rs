@@ -92,6 +92,10 @@ pub fn handle(req: &Req) -> Resp {
         "/api/invite" => return Resp::Json(200, pair::invite(&f.id)),
         "/api/history" => return Resp::Json(200, history(&f, req.q("path"))),
         "/api/tree" => return Resp::Json(200, tree(&f, req.q("seq"))),
+        "/api/board" => return Resp::Json(200, board(&f)),
+        "/api/board/post" => return done(board_write(&f, "board", &s("text"))),
+        "/api/board/now" => return done(board_write(&f, "now", &s("text"))),
+        "/api/board/setup" => return done(board_setup(&f)),
         "/api/file" => return Resp::Json(200, file(&f, req.q("path"))),
         "/api/raw" => {
             let (path, full) = (req.q("path"), folder_path(&f.root, req.q("path")));
@@ -193,7 +197,7 @@ fn working(f: &Folder, me: &str) -> Vec<Value> {
     let clock = f.st.lock().unwrap().clock.clone();
     let here = |e: &crate::store::Entry| (e.at as i64 - clock.get(&e.by).copied().unwrap_or(0)).max(0) as u64;
     let ix = f.idx.lock().unwrap();
-    for (p, e) in ix.entries.iter().filter(|(_, e)| !e.deleted && e.is_file() && e.at > 0) {
+    for (p, e) in ix.entries.iter().filter(|(p, e)| !e.deleted && e.is_file() && e.at > 0 && !p.starts_with(".githost/")) {
         let at = here(e).min(now);
         if now - at < 120_000 && !on.iter().any(|(q, id, ..)| q == p && *id == e.by) {
             on.push((p.clone(), e.by.clone(), "saved", at));
@@ -207,6 +211,144 @@ fn working(f: &Folder, me: &str) -> Vec<Value> {
             json!({"path": p, "who": a.name_of(id), "mine": id == me, "how": how, "at": at, "clash": others > 0})
         })
         .collect()
+}
+
+/// The shared scratchpad, kept as plain files in the folder so that coding agents (Codex, Claude
+/// Code and the like) can read and write it as easily as people can in the window. Every message
+/// is a file of its own under .githost/board/, so two laptops posting at once never touch the same
+/// file; what each laptop is doing now is one file per laptop under .githost/now/. Who wrote what
+/// comes from the sync itself (which laptop made the file), not from anything the file says.
+const BOARD: &str = ".githost/board/";
+const NOW: &str = ".githost/now/";
+const RULES_FILE: &str = ".githost/AGENTS.md";
+const POINTER: &str = "<!-- githost:begin -->\n## This folder is shared live (Githost)\n\nOther people and their coding agents are changing these files at the same time, on other laptops.\nBefore changing anything, read `.githost/AGENTS.md` and follow it.\n<!-- githost:end -->\n";
+const RULES: &str = r#"# Working in this folder together
+
+This folder is kept the same on several laptops by Githost: every file saved here appears on the
+others about a second later, and theirs appear here. Several people, each with their own coding
+agent, are working in it at the same time. These rules keep that from going wrong. They are for
+agents and people alike.
+
+## Before you start
+
+1. Read the newest messages in `.githost/board/` (one file per message) and every file in
+   `.githost/now/` (one per laptop: what it is working on and which files it is touching).
+2. Write what you are about to do in `.githost/now/<this laptop's name>.md` (use the output of
+   `hostname`), replacing what was there. Keep it short:
+
+   ```
+   Doing: login form validation
+   Files: src/auth/login.ts, src/auth/login.test.ts
+   ```
+
+   Empty the file when you are done.
+
+## While you work
+
+- Do not edit a file that another laptop lists under `Files:` in `.githost/now/`. If you need a
+  change there, ask on the board and work on something else until they answer.
+- Keep edits small and save whole, working files. Everyone else gets every save at once, so a
+  half-finished file breaks their build too.
+- Two saves of one file at the same moment leave a copy beside it named like
+  `name (Laptop's copy).ext`. If you see one, merge what it has into the real file, delete the
+  copy, and say so on the board.
+- A file may change under you at any time. Read a file again right before you edit it; never write
+  back a version you read a while ago.
+
+## Git: leave it to Githost
+
+Each laptop has its own `.git`, and Githost moves all of them together when someone presses
+Commit in its window. So:
+
+- Never run `git commit`, `push`, `pull`, `merge`, `rebase`, `reset`, `checkout`, `switch`,
+  `restore`, `stash` or `clean` here. Anything that rewrites files or history on one laptop is sent
+  to everyone as if you had typed it into their files.
+- Reading is fine: `git status`, `git diff`, `git log`, `git show`, `git blame`.
+- When a piece of work is ready, say so on the board; a person commits it from Githost.
+
+## Build output and secrets
+
+- Build output, dependencies and caches (`target/`, `node_modules/`, `dist/`, `.venv/`, ...) must
+  be in `.gitignore`: what is ignored stays on each laptop. Add the line before you first build.
+- Each laptop builds and runs tests for itself. A test may fail because someone else is midway
+  through a change; check the board before fixing what is not yours.
+- Never put passwords, keys or tokens in any file here, the board included.
+
+## The board
+
+To say something to everyone, create a new file in `.githost/board/` with a name nobody else will
+pick, for example `$(date +%s)-$(hostname)-$RANDOM.md`, and write the message in it (Markdown).
+Never edit or delete a message, your own or anyone else's: write a new one.
+
+Post when you start and finish a piece of work, when you need a file someone else has, when you
+change something others depend on (an interface, a schema, a shared type, a dependency), and when
+you are stuck. Say which files. Keep it to a few lines.
+"#;
+
+fn board(f: &Folder) -> Value {
+    let (a, me) = (app(), app().me());
+    let clock = f.st.lock().unwrap().clock.clone();
+    let mut found: Vec<(u64, String, String, bool)> = Vec::new(); // when, path, by, is a message
+    {
+        let ix = f.idx.lock().unwrap();
+        for (p, e) in ix.entries.range(".githost/".to_string()..).take_while(|(p, _)| p.starts_with(".githost/")) {
+            let (msg, now) = (p.starts_with(BOARD), p.starts_with(NOW));
+            if (msg || now) && !e.deleted && e.is_file() && e.size <= 64 * 1024 {
+                let at = if e.at > 0 { (e.at as i64 - clock.get(&e.by).copied().unwrap_or(0)).max(0) as u64 } else { e.mtime.max(0) as u64 };
+                found.push((at, p.clone(), e.by.clone(), msg));
+            }
+        }
+    }
+    found.sort();
+    let read = |p: &str| std::fs::read(folder_path(&f.root, p)).map(|b| String::from_utf8_lossy(&b[..b.len().min(8000)]).trim().to_string()).unwrap_or_default();
+    let total = found.iter().filter(|x| x.3).count();
+    let item = |(at, p, by, _): &(u64, String, String, bool)| json!({"at": at, "path": p, "who": a.name_of(by), "mine": *by == me, "text": read(p)});
+    let messages: Vec<Value> = found.iter().filter(|x| x.3).skip(total.saturating_sub(200)).map(item).filter(|m| m["text"] != "").collect();
+    let now: Vec<Value> = found.iter().filter(|x| !x.3).map(item).filter(|m| m["text"] != "").collect();
+    json!({"messages": messages, "now": now, "total": total, "rules": folder_path(&f.root, RULES_FILE).is_file(), "me_file": format!("{}{}.md", NOW, file_safe(&a.cfg().device_name))})
+}
+
+fn file_safe(name: &str) -> String {
+    let s: String = name.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '-' }).collect();
+    if s.trim_matches(['.', '-']).is_empty() { "laptop".into() } else { s }
+}
+
+/// A message from the window (a new file), or what this laptop is doing now (its one file).
+fn board_write(f: &Folder, kind: &str, text: &str) -> Result<String, String> {
+    let text = text.trim();
+    let name = file_safe(&app().cfg().device_name);
+    let rel = match kind {
+        "now" => format!("{}{}.md", NOW, name),
+        _ if text.is_empty() => return Err("Write something first".into()),
+        _ => format!("{}{}-{}-{}.md", BOARD, now_ms(), name, crate::hex(&crate::random(2))),
+    };
+    let full = folder_path(&f.root, &rel);
+    std::fs::create_dir_all(full.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&full, if text.is_empty() { String::new() } else { format!("{}\n", text) }).map_err(|e| e.to_string())?;
+    Ok(if kind == "now" { "Saved".into() } else { "Posted".into() })
+}
+
+/// Writes the rules for working together where coding agents look for instructions: the rules
+/// themselves in .githost/AGENTS.md, and a pointer to them in the folder's AGENTS.md (Codex and
+/// others) and CLAUDE.md (Claude Code), added to what those already say.
+fn board_setup(f: &Folder) -> Result<String, String> {
+    let w = |rel: &str, text: &str| {
+        let full = folder_path(&f.root, rel);
+        full.parent().map(std::fs::create_dir_all);
+        std::fs::write(full, text).map_err(|e| format!("{}: {}", rel, e))
+    };
+    w(RULES_FILE, RULES)?;
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let had = std::fs::read_to_string(folder_path(&f.root, name)).unwrap_or_default();
+        if !had.contains("<!-- githost:begin -->") {
+            let gap = if had.is_empty() || had.ends_with("\n\n") { "" } else if had.ends_with('\n') { "\n" } else { "\n\n" };
+            w(name, &format!("{}{}{}", had, gap, POINTER))?;
+        }
+    }
+    let _ = std::fs::create_dir_all(folder_path(&f.root, BOARD));
+    let _ = std::fs::create_dir_all(folder_path(&f.root, NOW));
+    git::keep_out_of_commits(&f.root);
+    Ok("Agents that open this folder are now told how to work with the others".into())
 }
 
 fn image_type(path: &str) -> Option<&'static str> {
@@ -235,7 +377,7 @@ fn tree(f: &Folder, seen: &str) -> Value {
     let entries: Vec<Value> = ix
         .entries
         .iter()
-        .filter(|(_, e)| !e.deleted)
+        .filter(|(p, e)| !e.deleted && !p.starts_with(".githost/") && p.as_str() != ".githost")
         .map(|(p, e)| {
             let at = if e.at > 0 { (e.at as i64 - clock.get(&e.by).copied().unwrap_or(0)).max(0) } else { e.mtime };
             json!({"p": p, "d": e.hash == "dir", "l": e.hash.strip_prefix("link:"), "s": e.size, "by": a.name_of(&e.by), "at": at})

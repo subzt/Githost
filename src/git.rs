@@ -96,10 +96,22 @@ pub fn web(remote: &str) -> (String, String) {
 /// "may be run" mark compared. The same bytes are on every laptop, Windows or Linux, so git must
 /// see the same thing on each, or one laptop shows every file as changed.
 fn settle_config(dir: &Path) {
+    keep_out_of_commits(dir);
     for (k, v) in [("core.autocrlf", "false"), ("core.safecrlf", "false"), ("core.fileMode", "false")] {
         if git(dir, &["config", "--local", "--get", k], false).ok().as_deref() != Some(v) {
             let _ = git(dir, &["config", "--local", k, v], false);
         }
+    }
+}
+
+/// The scratchpad travels between laptops but is not part of the project: it is left out of
+/// commits through this laptop's .git/info/exclude (a .gitignore line would keep it from travelling).
+pub fn keep_out_of_commits(dir: &Path) {
+    let file = dir.join(".git/info/exclude");
+    let had = std::fs::read_to_string(&file).unwrap_or_default();
+    if dir.join(".git").is_dir() && !had.lines().any(|l| l.trim() == ".githost/") {
+        let _ = std::fs::create_dir_all(dir.join(".git/info"));
+        let _ = std::fs::write(&file, format!("{}{}.githost/\n", had, if had.is_empty() || had.ends_with('\n') { "" } else { "\n" }));
     }
 }
 

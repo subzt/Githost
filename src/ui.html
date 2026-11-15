@@ -157,7 +157,21 @@ pre .a { background: var(--add); } pre .d { background: var(--del); } pre .h { c
 .tabs .n { font: 600 11.5px var(--text); background: var(--soft2); color: var(--ink2); border-radius: 9px; padding: 1px 7px; }
 .tabs .sp { flex: 1; }
 .wrap > section { display: none; }
-.wrap[data-tab="code"] > section[data-t="code"], .wrap[data-tab="changes"] > section[data-t="changes"], .wrap[data-tab="activity"] > section[data-t="activity"] { display: block; }
+.wrap[data-tab="code"] > section[data-t="code"], .wrap[data-tab="changes"] > section[data-t="changes"], .wrap[data-tab="activity"] > section[data-t="activity"], .wrap[data-tab="board"] > section[data-t="board"] { display: block; }
+.tabs .n.new { background: #d9772b; color: #fff; }
+.nowgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; margin-bottom: 16px; }
+.nowc { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; font-size: 13px; min-width: 0; }
+.nowc .h { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 6px; } .nowc .h .w { margin-left: auto; font-weight: 400; color: var(--ink3); font-size: 12px; }
+.nowc pre { margin: 0; padding: 0; border: 0; background: none; white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.5 var(--mono); max-height: 120px; }
+.nowc.clash { border-color: var(--bad); } .nowc .cl { color: var(--bad); font-size: 12px; margin-top: 6px; font-weight: 600; }
+.thread { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+.msgs { max-height: 52vh; overflow-y: auto; padding: 6px 16px; }
+.msg { display: flex; gap: 10px; padding: 10px 0; } .msg + .msg { border-top: 1px solid var(--line); }
+.msg .b { min-width: 0; flex: 1; } .msg .h { font-size: 12.5px; color: var(--ink3); } .msg .h b { color: var(--ink); font-weight: 600; font-size: 13.5px; margin-right: 6px; }
+.msg .md { padding: 2px 0 0; line-height: 1.5; } .msg .md p, .msg .md ul, .msg .md ol { margin: 0 0 6px; } .msg .md h1, .msg .md h2, .msg .md h3 { font-size: 15px; border: 0; margin: 6px 0 4px; padding: 0; }
+.say { border-top: 1px solid var(--line); padding: 12px 16px; } .say .foot { flex-wrap: wrap; justify-content: flex-end; } .say .foot .who { flex: 1 1 100%; display: block; margin: 0; } .say textarea { margin: 0; height: 64px; }
+.agents { margin-top: 16px; }
+
 .rbar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; min-width: 0; }
 .crumbs { font-size: 15px; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
 .crumbs button { color: var(--pri-t); font-weight: 600; } .crumbs button:hover { text-decoration: underline; }
@@ -340,7 +354,7 @@ function render() {
   }
   if (main.dataset.v !== f.id) {
     main.dataset.v = f.id; last = {}; mode = '';
-    main.innerHTML = '<div class="wrap"><div class="head" id="head"></div><div id="bar"></div><div id="setup"></div><div id="warn"></div><nav class="tabs" id="tabs"></nav><section data-t="code"><div id="working"></div><div id="code"></div></section><section data-t="changes"><div class="card"><h2 id="nowh"></h2><div id="compose"></div><div class="err" id="gerr"></div><div class="files" id="nowl"></div></div></section><section data-t="activity"><div class="people" id="people"></div><div class="line" id="line"></div></section></div>';
+    main.innerHTML = '<div class="wrap"><div class="head" id="head"></div><div id="bar"></div><div id="setup"></div><div id="warn"></div><nav class="tabs" id="tabs"></nav><section data-t="code"><div id="working"></div><div id="code"></div></section><section data-t="changes"><div class="card"><h2 id="nowh"></h2><div id="compose"></div><div class="err" id="gerr"></div><div class="files" id="nowl"></div></div></section><section data-t="activity"><div class="people" id="people"></div><div class="line" id="line"></div></section><section data-t="board"><div id="board"></div></section></div>';
   }
   const [d, text] = statusOf(f), inv = f.invite;
   put($('#head'), `<div class="t"><div class="status ${d === 'bad' ? 'bad' : ''}"><span class="dot ${d}"></span><span class="ell">${esc(text)}</span></div><h1>${esc(f.name)}</h1>
@@ -351,16 +365,58 @@ function render() {
   put($('#bar'), d === 'busy' ? '<div class="bar"></div>' : '');
   // Tabs, as a repository's page has them; the counts say where there is something to do.
   const nCh = G?.changes?.length || 0, wrap = $('.wrap', main);
-  if (!['code', 'changes', 'activity'].includes(tab)) tab = 'code';
+  if (!['code', 'changes', 'activity', 'board'].includes(tab)) tab = 'code';
+  const seenAt = +keep('board:' + f.id) || 0, unread = (Bd?.messages || []).filter(m => !m.mine && m.at > seenAt).length;
+  if (tab === 'board' && Bd?.messages?.length) keep('board:' + f.id, String(Math.max(seenAt, ...Bd.messages.map(m => m.at))));
   wrap.dataset.tab = tab;
   const tb = (id, label, n) => `<button class="${tab === id ? 'on' : ''}" data-tab="${id}">${label}${n ? `<span class="n">${n}</span>` : ''}</button>`;
-  put($('#tabs'), tb('code', 'Files') + tb('changes', G?.repo ? 'Changes' : 'GitHub', nCh) + tb('activity', 'Activity', L?.commits?.length) + `<span class="sp"></span><button data-do="history">History</button>`);
+  put($('#tabs'), tb('code', 'Files') + tb('changes', G?.repo ? 'Changes' : 'GitHub', nCh) + tb('activity', 'Activity', L?.commits?.length) + tb('board', 'Board', tab === 'board' ? 0 : unread).replace('class="n"', 'class="n new"') + `<span class="sp"></span><button data-do="history">History</button>`);
   const warn = [];
   if (f.plain?.length) warn.push(`${names(f.plain.map(label))} ${f.plain.length > 1 ? 'are' : 'is'} on an older Githost, so what you exchange is not encrypted. Update Githost there.`);
   if (f.skipped?.length) warn.push(`${plural(f.skipped.length, 'file')} from the others cannot be kept on this system under ${f.skipped.length > 1 ? 'their names' : 'its name'} (${f.skipped.slice(0, 3).map(base).join(', ')}${f.skipped.length > 3 ? '…' : ''}). Rename ${f.skipped.length > 1 ? 'them' : 'it'} on the laptop ${f.skipped.length > 1 ? 'they come' : 'it comes'} from.`);
   if (f.unportable?.length) warn.push(`Windows laptops cannot take ${f.unportable.length > 1 ? 'these names' : 'this name'}: ${f.unportable.slice(0, 3).map(base).join(', ')}${f.unportable.length > 3 ? '…' : ''}. Avoid < > : " | ? * and names ending in a dot.`);
   put($('#warn'), warn.map(w => `<div class="notice"><span>⚠</span><span>${esc(w)}</span></div>`).join(''));
-  renderSetup(); renderWorking(f); renderCode(f); renderNow(); renderLine(f);
+  renderSetup(); renderWorking(f); renderCode(f); renderNow(); renderLine(f); renderBoard(f);
+}
+
+// ----- Board: what each laptop is doing now, and a thread everyone (and their agents) writes to -----
+let Bd = null, boardSaid = 0;
+const filesOf = t => (/^\s*files?\s*:(.*)$/im.exec(t)?.[1] || '').split(/[,\s]+/).map(x => x.trim()).filter(x => x && x.length > 2);
+function renderBoard(f) {
+  const el = $('#board'); if (!el) return;
+  if (!Bd) return put(el, '<div class="none">Loading…</div>');
+  // Two laptops listing the same file is a clash before anyone has saved anything.
+  const claims = Bd.now.map(n => ({ ...n, files: filesOf(n.text) }));
+  const nowHtml = claims.map(n => {
+    const both = claims.filter(o => o.who !== n.who).flatMap(o => o.files.filter(x => n.files.includes(x)).map(x => `${base(x)} (${label(o.who)} too)`));
+    return `<div class="nowc ${both.length ? 'clash' : ''}"><div class="h">${av(n.who, 'sm')}<span class="ell">${esc(n.mine ? 'You' : label(n.who))}</span><span class="w">${ago(n.at)}</span></div><pre>${esc(n.text)}</pre>${both.length ? `<div class="cl">Same file: ${esc(both.join(', '))}</div>` : ''}</div>`;
+  }).join('');
+  const msgs = Bd.messages.map(m => `<div class="msg">${av(m.who, 'lg')}<div class="b"><div class="h"><b>${esc(m.mine ? 'You' : label(m.who))}</b>${ago(m.at)}</div><div class="md">${md(m.text, '')}</div></div></div>`).join('')
+    || '<div class="none" style="padding:18px 0">Nothing yet. Say what you are about to work on, so nobody else starts the same thing.</div>';
+  const mine = Bd.now.find(n => n.mine)?.text || '';
+  if (el.dataset.f !== f.id) {
+    el.dataset.f = f.id; last.bnow = last.bmsgs = last.bagents = null;
+    el.innerHTML = `<div class="nowgrid" id="bnow"></div>
+      <div class="thread"><div class="msgs" id="bmsgs"></div><div class="say"><textarea class="field" id="bsay" placeholder="Tell everyone: what you are starting, what you finished, what you need. Ctrl Enter posts."></textarea>
+        <div class="foot"><span class="who">One file per message in <span class="mono">.githost/board/</span>, so agents can read and post too.</span><button class="btn ghost" data-do="mynow">What I am doing now…</button><button class="btn" data-do="post">Post</button></div></div></div>
+      <div class="agents" id="bagents"></div>`;
+  }
+  put($('#bnow'), nowHtml);
+  const box = $('#bmsgs'), atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40, before = last.bmsgs;
+  put(box, msgs);
+  if (before !== last.bmsgs && (atEnd || before == null)) box.scrollTop = box.scrollHeight;
+  put($('#bagents'), `<div class="card"><h2>Coding agents</h2><h3 style="margin-top:10px">${Bd.rules ? 'Agents here are told how to work together' : 'Tell everyone\'s agents how to work together'}</h3>
+    <p>${Bd.rules ? 'The rules are in <span class="mono">.githost/AGENTS.md</span>, and <span class="mono">AGENTS.md</span> (Codex and others) and <span class="mono">CLAUDE.md</span> (Claude Code) point to them, on every laptop.'
+      : 'Writes the rules into <span class="mono">.githost/AGENTS.md</span> and points <span class="mono">AGENTS.md</span> (Codex and others) and <span class="mono">CLAUDE.md</span> (Claude Code) at them, for every laptop: read the board first, say which files you are on, do not touch files someone else has, and leave git to the Commit button.'}</p>
+    <div class="pill">${Bd.rules ? '<button class="btn ghost" data-view=".githost/AGENTS.md">Read the rules</button>' : '<button class="btn" data-do="agents">Set up for agents</button>'}<button class="btn ghost" data-do="prompt">Copy a first message for your agent</button></div></div>`);
+  // Said once when someone else posts while this tab is not open.
+  const newest = Bd.messages.filter(m => !m.mine).at(-1);
+  if (newest && newest.at > boardSaid) { if (boardSaid && tab !== 'board') toast(`${label(newest.who)}: ${newest.text.split('\n')[0].slice(0, 70)}`); boardSaid = newest.at; }
+  else if (!boardSaid) boardSaid = 1;
+}
+async function boardTick() {
+  const f = folder(); if (!f) return;
+  try { const b = await api('/api/board?f=' + f.id); if (f.id === sel) { Bd = b; render(); } } catch {}
 }
 
 // ----- Files: the folder as a repository's front page shows it -----
@@ -638,7 +694,7 @@ async function loadLog() {
   try { const l = await api('/api/git/log?f=' + id); if (id === sel) { L = l; render(); } } catch {}
 }
 function select(id) {
-  sel = id; keep('sel', id); G = L = T = null; cwd = ''; viewing = null; open = {}; render(); gitTick(); treeTick();
+  sel = id; keep('sel', id); G = L = T = Bd = null; boardSaid = 0; cwd = ''; viewing = null; open = {}; render(); gitTick(); treeTick(); boardTick();
 }
 const redraw = () => { delete last.line; render(); };
 
@@ -758,7 +814,7 @@ document.addEventListener('click', async e => {
   }
   if (d.tab) { tab = d.tab; keep('tab', tab); return render(); }
   if (d.go !== undefined) { cwd = d.go; viewing = null; tab = 'code'; render(); $('#main').scrollTop = 0; return; }
-  if (d.view !== undefined) return openFile(d.view);
+  if (d.view !== undefined) { tab = 'code'; return openFile(d.view); }
   if (d.hist !== undefined) { document.querySelectorAll('.shade').forEach(x => x.remove()); return historySheet(d.hist); }
   if (d.f) return d.f !== sel && select(d.f);
   if (d.dir) { closed.has(d.dir) ? closed.delete(d.dir) : closed.add(d.dir); delete last.nowl; return redraw(); }
@@ -784,6 +840,12 @@ document.addEventListener('click', async e => {
     commit: async () => { if (await run('/api/git/commit', { message: $('#msg').value }) && $('#msg')) $('#msg').value = ''; },
     pull: () => run('/api/git/pull'), push: () => run('/api/git/push'), history: () => historySheet(''),
     src: () => { showSrc = !showSrc; render(); },
+    post: async () => { const t = $('#bsay'); if (!t.value.trim()) return; try { await api('/api/board/post', { f: sel, text: t.value }); t.value = ''; setTimeout(boardTick, 1300); } catch (err) { toast(err.message); } },
+    mynow: () => sheet(`<h3>What you are doing now</h3><p>Shown to everyone at the top of the board, and read by their agents before they start. List the files you are on after <span class="mono">Files:</span> so nobody else touches them. Leave it empty when you are done.</p>
+      <textarea class="field mono" id="nw" style="height:110px;margin:0" placeholder="Doing: login form validation&#10;Files: src/auth/login.ts, src/auth/login.test.ts">${esc(Bd?.now.find(n => n.mine)?.text || '')}</textarea>${buttons('Save', true)}`,
+      (sh, close, fail) => $('#go', sh).onclick = () => api('/api/board/now', { f: sel, text: $('#nw', sh).value }).then(() => { close(); setTimeout(boardTick, 1300); }, fail)),
+    agents: () => api('/api/board/setup', { f: sel }).then(r => { toast(r.message); setTimeout(boardTick, 1300); }, err => toast(err.message)),
+    prompt: () => navigator.clipboard.writeText('This folder is shared live with other people and their coding agents through Githost. Before you change anything, read .githost/AGENTS.md and follow it: read the newest messages in .githost/board/ and the files in .githost/now/, write what you are about to do in your own file under .githost/now/, do not edit files another laptop lists there, post on the board when you start, finish or need something, and never run git commands that change files or history.').then(() => toast('Copied. Paste it as the first message to your agent.'), () => toast('Could not copy')),
     rekey: () => sheet(`<h3>Reset who has access to ${esc(f.name)}?</h3><p>Every other laptop is shut out of this folder at once. Their files stay with them, and nothing more is exchanged until they join again with a new code from here. Use this when a laptop should no longer have the folder.</p>${buttons('Reset access', true)}`,
       (sh, close, fail) => $('#go', sh).onclick = () => { $('#go', sh).disabled = true; api('/api/folders/rekey', { f: f.id }).then(() => { close(); toast('Access reset. Invite the laptops that should have it.'); tick(); }, fail); }),
     fix: () => api('/api/setup/fix', { what: d.what }).then(setupTick, e => toast(e.message)),
@@ -793,6 +855,7 @@ document.addEventListener('click', async e => {
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') document.querySelectorAll('.shade,.menu').forEach(x => x.remove());
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && e.target.id === 'bsay') $('[data-do="post"]')?.click();
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && e.target.id === 'msg') $('[data-do="commit"]:not(:disabled)')?.click();
 });
 
@@ -801,6 +864,7 @@ if (localPage) {
   setInterval(tick, 1000);
   setInterval(setupTick, 2000);
   setInterval(treeTick, 2500);
+  setInterval(boardTick, 2000);
   setInterval(gitTick, 2500);
   setInterval(redraw, 30000);
 } else {
