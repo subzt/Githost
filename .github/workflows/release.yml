@@ -1,4 +1,4 @@
-name: Windows release
+name: Release
 
 on:
   push:
@@ -15,10 +15,8 @@ permissions:
   contents: read
 
 jobs:
-  release:
+  windows:
     runs-on: windows-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,17 +27,58 @@ jobs:
         run: cargo build --release --locked
       - name: Package Windows download
         shell: pwsh
-        run: Compress-Archive -Path target/release/githost.exe, README.md, docs -DestinationPath target/release/githost-windows-x64.zip
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/githost.exe dist/
+          Compress-Archive -Path target/release/githost.exe, README.md, docs -DestinationPath dist/githost-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  linux:
+    # The oldest supported runner, so the binary runs on older glibc too (Ubuntu 22.04 and newer).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Test
+        run: cargo test --locked
+      - name: Build Linux executable
+        run: cargo build --release --locked
+      - name: Package Linux download
+        run: |
+          mkdir -p dist/githost
+          cp target/release/githost README.md dist/githost/
+          cp -r docs dist/githost/
+          tar -C dist -czf dist/githost-linux-x64.tar.gz githost
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/githost-linux-x64.tar.gz
+
+  publish:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Publish downloads
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release view $env:RELEASE_TAG *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:RELEASE_TAG target/release/githost.exe target/release/githost-windows-x64.zip --clobber
-          } else {
-            gh release create $env:RELEASE_TAG target/release/githost.exe target/release/githost-windows-x64.zip --verify-tag --generate-notes --title "Githost $env:RELEASE_TAG"
-          }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          files=(dist/githost.exe dist/githost-windows-x64.zip dist/githost-linux-x64.tar.gz)
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${files[@]}" --verify-tag --generate-notes --title "Githost $RELEASE_TAG"
+          fi

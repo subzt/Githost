@@ -230,7 +230,10 @@ pub fn start() {
 /// Asks the laptops added by address who they are, every few seconds.
 fn manual_loop() {
     loop {
-        for m in app().cfg().manual_peers.clone() {
+        // Copied out first: a `for` keeps its iterator's temporaries (here the settings lock) until the
+        // loop ends, and upsert takes that lock again to learn the laptop's name.
+        let manual = app().cfg().manual_peers.clone();
+        for m in manual {
             let target = if m.contains(':') { m } else { format!("{}:{}", m, PORT) };
             let Some(addr) = target.to_socket_addrs().ok().and_then(|mut a| a.next()) else { continue };
             if let Ok(v) = request("GET", addr, "/p/hello", &[], Duration::from_secs(3)).and_then(Reply::json) {

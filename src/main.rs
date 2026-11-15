@@ -172,7 +172,8 @@ fn main() {
     store::init(data, port, disc, disc_send);
     let a = store::app();
     log!("Githost {} as {} on port {}", env!("CARGO_PKG_VERSION"), a.cfg().device_name, port);
-    for fc in a.cfg().folders.clone() {
+    let folders = a.cfg().folders.clone();
+    for fc in folders {
         a.open_folder(&fc);
     }
     std::thread::spawn(|| loop {

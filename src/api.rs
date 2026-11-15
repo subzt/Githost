@@ -39,7 +39,9 @@ pub fn handle(req: &Req) -> Resp {
             app().close_folder(&s("id"));
             return ok();
         }
-        ("POST", "/api/pick") => return Resp::Json(200, json!({"path": pick_folder(&s("title"))})),
+        ("POST", "/api/pick") => {
+            return pick_folder(&s("title")).map_or_else(|e| Resp::err(500, e), |p| Resp::Json(200, json!({"path": p})))
+        }
         ("POST", "/api/open-url") if ["https://github.com/", "https://git-scm.com/"].iter().any(|p| s("url").starts_with(p)) => {
             let _ = open::that_detached(s("url"));
             return ok();
@@ -203,7 +205,14 @@ pub fn open_window(port: u16) {
         .filter_map(|v| std::env::var(v).ok())
         .flat_map(|b| [r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"].map(|e| Path::new(&b).join(e)))
         .collect();
-    found.extend(["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/microsoft-edge"].map(PathBuf::from));
+    found.push(PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
+    // Linux: any Chromium-based browser on PATH (they all take --app); otherwise the default browser.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    found.extend(
+        ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable", "brave", "brave-browser", "vivaldi", "vivaldi-stable"]
+            .iter()
+            .filter_map(|n| on_path(n)),
+    );
     let spawned = found.into_iter().find(|p| p.is_file()).map(|b| {
         std::process::Command::new(b)
             .arg(format!("--app={}", url))
@@ -240,7 +249,36 @@ public static class P {
 [P]::Pick($env:FS_TITLE)
 "#;
 
-fn pick_folder(title: &str) -> String {
+/// The full path of a program on PATH, if it is there.
+#[cfg(unix)]
+fn on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+/// On Linux: KDE's own picker on KDE, GTK's (zenity) elsewhere, whichever of the two is installed.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_picker(title: &str) -> Result<std::process::Command, String> {
+    let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_uppercase().contains("KDE"));
+    let start = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let kdialog = || {
+        on_path("kdialog").map(|p| {
+            let mut c = quiet(&p.to_string_lossy());
+            c.args(["--getexistingdirectory", &start, "--title", title]);
+            c
+        })
+    };
+    let zenity = || {
+        on_path("zenity").map(|p| {
+            let mut c = quiet(&p.to_string_lossy());
+            c.args(["--file-selection", "--directory", "--title", title]);
+            c
+        })
+    };
+    let found = if kde { kdialog().or_else(zenity) } else { zenity().or_else(kdialog) };
+    found.ok_or_else(|| "Choosing a folder needs zenity or kdialog; install one of them (for example: sudo pacman -S zenity, or sudo apt install zenity)".into())
+}
+
+fn pick_folder(title: &str) -> Result<String, String> {
     #[cfg(windows)]
     let mut c = {
         let script = app().data.join("pick.ps1");
@@ -254,14 +292,13 @@ fn pick_folder(title: &str) -> String {
     #[cfg(target_os = "macos")]
     c.arg("-e").arg(format!("POSIX path of (choose folder with prompt \"{}\")", title.replace('"', "")));
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut c = quiet("zenity");
-    #[cfg(all(unix, not(target_os = "macos")))]
-    c.args(["--file-selection", "--directory", "--title", title]);
+    let mut c = linux_picker(title)?;
     match c.stdin(Stdio::null()).output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().trim_end_matches(['/', '\\']).to_string(),
+        // Closing the picker prints nothing, which is "" here.
+        Ok(o) => Ok(String::from_utf8_lossy(&o.stdout).trim().trim_end_matches(['/', '\\']).to_string()),
         Err(e) => {
             log!("folder picker: {}", e);
-            String::new()
+            Err(format!("The folder picker did not open ({})", e))
         }
     }
 }

@@ -42,6 +42,11 @@ pub fn git(dir: &Path, args: &[&str], interactive: bool) -> Result<String, Strin
     match (out.status.success(), text(&out.stderr)) {
         (true, _) => Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string()),
         (false, e) if e.is_empty() => Err(text(&out.stdout)),
+        // No credential helper (usual on Linux): git wanted to ask for a username and could not.
+        (false, e) if e.contains("terminal prompts disabled") || e.contains("could not read Username") => Err(format!(
+            "Git has no GitHub sign-in on this laptop. Set one up once, then try again: install Git Credential Manager (git-credential-manager), or the GitHub CLI and run `gh auth login`. ({})",
+            e
+        )),
         (false, e) => Err(e),
     }
 }

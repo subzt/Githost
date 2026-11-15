@@ -45,6 +45,32 @@ Closing the window keeps the folders syncing. Opening the app again brings the w
 Git must be installed ([git-scm.com](https://git-scm.com/downloads)) for the repository part;
 syncing works without it.
 
+### On Linux
+
+1. From the [latest release](https://github.com/Subalzt/Githost/releases/latest), download
+   **githost-linux-x64.tar.gz**, extract it, and run `./githost` from the `githost` folder (x86-64,
+   any distribution from Ubuntu 22.04's age on). Windows and Linux laptops can share the same folder.
+2. **The window**: Chrome, Chromium, Edge, Brave or Vivaldi, when one is installed, gives it its own
+   window. Otherwise it opens as a tab in your usual browser (Firefox, say); closing the tab keeps
+   the folders syncing, and running `githost` again brings it back.
+3. **Choosing folders** uses `kdialog` on KDE and `zenity` elsewhere, whichever is installed; with
+   neither, the app says to install one (`sudo pacman -S zenity` or `sudo apt install zenity`).
+4. **The firewall**: when one is on (ufw is on by default on CachyOS, Manjaro and some others),
+   let the other laptops in, or they cannot find or reach this one:
+
+   ```bash
+   sudo ufw allow 47800/tcp && sudo ufw allow 47801/udp
+   ```
+
+   With firewalld: `sudo firewall-cmd --permanent --add-port=47800/tcp --add-port=47801/udp && sudo firewall-cmd --reload`.
+5. **Pushing to GitHub**: Linux has no GitHub sign-in for git out of the box. Set one up once, with
+   the GitHub CLI (`gh auth login`, then `gh auth setup-git`) or
+   [Git Credential Manager](https://github.com/git-ecosystem/git-credential-manager). Until then,
+   pushing says so.
+
+To start it with your desktop, put a `githost.desktop` with `Exec=/path/to/githost` in
+`~/.config/autostart/`.
+
 ### If you opened the HTML file and cannot choose a folder
 
 `src/ui.html` is the app's interface, served by the executable. Opening it directly in a browser
@@ -96,8 +122,8 @@ edited on one laptop and deleted on another is kept.
 ## Limits
 
 - Same network only (or one reachable by address).
-- Built and tested on Windows; the code builds for macOS and Linux (the window uses Chrome or
-  Edge there too) but has not been tried on them.
+- Built and tested on Windows and Linux. The code builds for macOS (the window uses Chrome there
+  too) but has not been tried on it.
 
 ## Building
 
@@ -105,7 +131,7 @@ edited on one laptop and deleted on another is kept.
 cargo build --release
 ```
 
-The app is `target/release/githost.exe`. For trying two on one laptop:
+The app is `target/release/githost.exe` (`target/release/githost` on Linux). For trying two on one laptop:
 `--data DIR --port N --disc N --disc-send N,M --no-window`.
 
 Pushing a `v*` tag runs the Windows release workflow, which tests and builds the app and attaches
