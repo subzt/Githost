@@ -26,55 +26,59 @@ between, and a GitHub repository behind each one that anyone commits to with one
 
 ## Getting started
 
-1. Open the [latest release](https://github.com/Subalzt/Githost/releases/latest) and download
-   **githost.exe** under **Assets** (or extract it from **githost-windows-x64.zip**). Run it on
-   each Windows laptop. It opens its own window (Edge or Chrome in app mode).
-2. Windows asks whether it may use the network: allow it on **Private networks**. Without that,
-   other laptops cannot reach this one.
-3. **New shared folder**, choose the folder, and read out the 4-digit code it shows. On the other
+1. Open the [latest release](https://github.com/Subalzt/Githost/releases/latest) and download, under
+   **Assets**:
+   - Windows: **githost.exe** (or extract it from **githost-windows-x64.zip**) and run it.
+   - Linux: **githost-linux-x64.tar.gz**, extract it, and run `./githost` from the `githost` folder
+     (x86-64, any distribution from Ubuntu 22.04's age on).
+
+   Windows and Linux laptops share the same folders. It opens its own window (Chrome, Edge,
+   Chromium, Brave or Vivaldi in app mode), or a tab in your usual browser when none of those is
+   installed.
+2. **This laptop**, at the top of the window, lists anything still missing here, each with one
+   button:
+   - **Install** / **Sign in**: Git, and on Linux GitHub CLI, are installed for you (Windows with
+     winget, Linux with pacman, apt, dnf or zypper, after your password). Then Githost shows a code
+     and opens github.com/login/device: type the code there and approve. That is the GitHub
+     sign-in every push uses, and commits get your GitHub name and its no-reply email unless you
+     already set a name. On Windows, Git's own Credential Manager signs you in on the first push
+     instead.
+   - **Allow**: lets the other laptops through the firewall (a Windows Firewall rule after
+     Windows asks for permission, or ufw/firewalld rules after your password). Without it, the
+     others cannot find or reach this laptop.
+
+   When everything is ready, the card is gone.
+3. **Share a folder**, choose the folder, and read out the 4-digit code it shows. On the other
    laptops: **Join with a code**, type it, and choose an empty folder to keep it in. The code works
    for 10 minutes, for as many laptops as you give it to; **Invite** makes a new one later. Each
    shared folder can have its own invite open at the same time, each with its own code.
-4. In **Changes**, paste the repository (`owner/repo` is enough) and **Connect**. The first push
-   opens GitHub's own sign-in (Git Credential Manager, which comes with Git for Windows). Each pal
-   needs to be a collaborator on the repository to push.
+4. Paste the repository (`owner/repo` is enough) and **Connect**. An empty shared folder gets the
+   repository's files, which then go to every laptop; a folder that already has files keeps them
+   and takes the history beside them. The other laptops connect by themselves. Each pal needs to be
+   a collaborator on the repository to push.
 
 Closing the window keeps the folders syncing. Opening the app again brings the window back;
-**Settings → Quit** stops it.
+**Settings → Quit** stops it. Syncing works without Git; only the repository part needs it.
 
-Git must be installed ([git-scm.com](https://git-scm.com/downloads)) for the repository part;
-syncing works without it.
+On Linux, choosing folders uses `kdialog` on KDE and `zenity` elsewhere; with neither, the app says
+to install one. To start Githost with your desktop, put a `githost.desktop` with
+`Exec=/path/to/githost` in `~/.config/autostart/`.
 
-### On Linux
+### If laptops cannot find each other
 
-1. From the [latest release](https://github.com/Subalzt/Githost/releases/latest), download
-   **githost-linux-x64.tar.gz**, extract it, and run `./githost` from the `githost` folder (x86-64,
-   any distribution from Ubuntu 22.04's age on). Windows and Linux laptops can share the same folder.
-2. **The window**: Chrome, Chromium, Edge, Brave or Vivaldi, when one is installed, gives it its own
-   window. Otherwise it opens as a tab in your usual browser (Firefox, say); closing the tab keeps
-   the folders syncing, and running `githost` again brings it back.
-3. **Choosing folders** uses `kdialog` on KDE and `zenity` elsewhere, whichever is installed; with
-   neither, the app says to install one (`sudo pacman -S zenity` or `sudo apt install zenity`).
-4. **The firewall**: when one is on (ufw is on by default on CachyOS, Manjaro and some others),
-   let the other laptops in, or they cannot find or reach this one:
-
-   ```bash
-   sudo ufw allow 47800/tcp && sudo ufw allow 47801/udp
-   ```
-
-   With firewalld: `sudo firewall-cmd --permanent --add-port=47800/tcp --add-port=47801/udp && sudo firewall-cmd --reload`.
-5. **Pushing to GitHub**: Linux has no GitHub sign-in for git out of the box. Set one up once, with
-   the GitHub CLI (`gh auth login`, then `gh auth setup-git`) or
-   [Git Credential Manager](https://github.com/git-ecosystem/git-credential-manager). Until then,
-   pushing says so.
-
-To start it with your desktop, put a `githost.desktop` with `Exec=/path/to/githost` in
-`~/.config/autostart/`.
+- **This laptop** shows **Allow** on a laptop whose firewall keeps the others out; do that on each
+  laptop. Joining says which laptop it heard but could not reach.
+- By hand, on Linux: `sudo ufw allow 47800/tcp && sudo ufw allow 47801/udp`, or with firewalld
+  `sudo firewall-cmd --permanent --add-port=47800/tcp --add-port=47801/udp && sudo firewall-cmd --reload`.
+  On Windows: allow `githost.exe` under Windows Security → Firewall & network protection → Allow an
+  app through firewall, for the kind of network you are on.
+- Networks that keep laptops from seeing each other at all (some office and hotel Wi-Fi): add the
+  other laptop's address under **Settings → Laptops by address**.
 
 ### If you opened the HTML file and cannot choose a folder
 
 `src/ui.html` is the app's interface, served by the executable. Opening it directly in a browser
-does not start Githost, so it cannot open the folder picker or sync files. Run `githost.exe` instead;
+does not start Githost, so it cannot open the folder picker or sync files. Run `githost.exe` (or `githost` on Linux) instead;
 its window connects to the app on this laptop at `http://127.0.0.1:47800/`.
 
 GitHub's **Code → Download ZIP** and the release's **Source code** downloads contain source code,

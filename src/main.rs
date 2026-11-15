@@ -5,6 +5,7 @@ mod api;
 mod git;
 mod net;
 mod pair;
+mod setup;
 mod store;
 mod sync;
 
@@ -102,10 +103,11 @@ pub fn url_encode(s: &str) -> String {
     s.bytes().map(|c| if c.is_ascii_alphanumeric() || b"-_.~/".contains(&c) { (c as char).to_string() } else { format!("%{:02X}", c) }).collect()
 }
 
-/// A command that never flashes a console window on Windows.
+/// A command that never flashes a console window on Windows (git and gh found even where PATH
+/// does not reach them yet, as right after installing them).
 pub fn quiet(program: &str) -> Command {
     #[allow(unused_mut)]
-    let mut c = Command::new(program);
+    let mut c = Command::new(setup::program(program));
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
     c
@@ -170,6 +172,7 @@ fn main() {
         return;
     };
     store::init(data, port, disc, disc_send);
+    setup::start();
     let a = store::app();
     log!("Githost {} as {} on port {}", env!("CARGO_PKG_VERSION"), a.cfg().device_name, port);
     let folders = a.cfg().folders.clone();

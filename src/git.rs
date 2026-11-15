@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::net::{self, Peer};
+use crate::net::Peer;
 use crate::store::{app, Folder};
 use crate::{log, now_ms};
 
@@ -44,7 +44,7 @@ pub fn git(dir: &Path, args: &[&str], interactive: bool) -> Result<String, Strin
         (false, e) if e.is_empty() => Err(text(&out.stdout)),
         // No credential helper (usual on Linux): git wanted to ask for a username and could not.
         (false, e) if e.contains("terminal prompts disabled") || e.contains("could not read Username") => Err(format!(
-            "Git has no GitHub sign-in on this laptop. Set one up once, then try again: install Git Credential Manager (git-credential-manager), or the GitHub CLI and run `gh auth login`. ({})",
+            "This laptop is not signed in to GitHub (or the repository is private and this account cannot see it). Use Set up GitHub under This laptop, then try again. ({})",
             e
         )),
         (false, e) => Err(e),
@@ -208,15 +208,17 @@ pub fn connect(f: &Folder, url: &str, interactive: bool) -> Result<String, Strin
         return Err("Paste the repository's address".into());
     }
     let _b = busy(f)?;
+    // Nothing here and nothing on the other laptops either: the repository's files come in (and from
+    // here go to the others). Otherwise the files that are here stay and only the history comes.
     let empty = std::fs::read_dir(dir).map_or(true, |rd| rd.flatten().all(|e| e.file_name() == crate::sync::SCRATCH));
+    let take_files = empty && f.idx.lock().unwrap().files_and_bytes().0 == 0;
     if dir.join(".git").exists() {
         let verb = if git(dir, &["remote", "get-url", "origin"], false).is_ok() { "set-url" } else { "add" };
         git(dir, &["remote", verb, "origin", &url], false)?;
         git(dir, &["fetch", "--quiet", "origin"], interactive)?;
-    } else if interactive && empty && net::for_folder(&f.id).is_empty() {
-        git(dir, &["clone", "--quiet", &url, "."], true)?;
     } else {
-        // The files are already here (or arriving from the others): keep them and take only the history.
+        // Not `git clone`, which will not go into a folder with anything in it (the sync's own
+        // scratch folder counts).
         git(dir, &["init", "--quiet"], false)?;
         git(dir, &["remote", "add", "origin", &url], false)?;
         if let Err(e) = git(dir, &["fetch", "--quiet", "origin"], interactive) {
@@ -226,7 +228,8 @@ pub fn connect(f: &Folder, url: &str, interactive: bool) -> Result<String, Strin
         let sym = git(dir, &["ls-remote", "--symref", "origin", "HEAD"], interactive).unwrap_or_default();
         let branch = sym.lines().find_map(|l| l.strip_prefix("ref: refs/heads/")?.split_whitespace().next()).unwrap_or("main");
         git(dir, &["symbolic-ref", "HEAD", &format!("refs/heads/{}", branch)], false)?;
-        if git(dir, &["reset", "-q", "--mixed", &format!("origin/{}", branch)], false).is_ok() {
+        let how = if take_files { "--hard" } else { "--mixed" };
+        if git(dir, &["reset", "-q", how, &format!("origin/{}", branch)], false).is_ok() {
             let _ = git(dir, &["branch", "-q", &format!("--set-upstream-to=origin/{}", branch)], false);
         }
     }

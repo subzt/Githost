@@ -126,6 +126,15 @@ pre { margin: 4px 0 8px; padding: 8px 0; background: var(--soft); border: 1px so
 pre span { display: block; padding: 0 12px; white-space: pre; min-width: max-content; }
 pre .a { background: var(--add); } pre .d { background: var(--del); } pre .h { color: var(--ink3); }
 .none { color: var(--ink3); padding: 12px 0; }
+.setup { margin-bottom: 20px; padding-top: 12px; padding-bottom: 6px; }
+.srow { display: flex; align-items: center; gap: 12px; padding: 10px 0; }
+.srow + .srow, .code + .srow { border-top: 1px solid var(--line); }
+.srow .t { flex: 1; min-width: 0; } .srow .t b { font-weight: 600; } .srow .s { color: var(--ink2); font-size: 13px; }
+.srow.bad .t b { color: var(--bad); }
+.code { padding: 4px 0 14px; } .code .tiles > div { width: 42px; height: 54px; font-size: 25px; }
+.code .tiles > .dash { width: auto; border: 0; background: none; color: var(--ink3); }
+.code .pill { justify-content: center; }
+.hello .setup { margin: 0 0 26px; text-align: left; }
 
 .hello { max-width: 720px; margin: 0 auto; padding: 14vh 40px 40px; }
 .hello h1 { font-size: 40px; margin: 0 0 14px; }
@@ -185,7 +194,7 @@ pre .a { background: var(--add); } pre .d { background: var(--del); } pre .h { c
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const localPage = location.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(location.hostname);
-const connectionError = 'Cannot reach Githost. Open githost.exe on this laptop, then try again.';
+const connectionError = 'Cannot reach Githost. Open Githost on this laptop, then try again.';
 const api = async (path, body) => {
   if (!localPage) throw new Error('Open githost.exe to choose and sync folders. This HTML file cannot run the app by itself.');
   let r;
@@ -243,6 +252,8 @@ function treeHtml(files, row, key) {
 
 let S, G, L, sel = keep('sel'), open = {}, last = {}, mode = '';
 const folder = () => S?.folders.find(f => f.id === sel);
+// This laptop's setup: Git, a GitHub sign-in, and a firewall that lets the others in.
+let U = null, seenTask = 0;
 const statusOf = f => f.error ? ['bad', f.error] : f.pending || f.current ? ['busy', f.current ? 'Getting ' + f.current.split('/').pop() : `Getting ${plural(f.pending, 'file')}`]
   : !f.peers.length ? ['', 'Waiting for the others to come online'] : f.synced ? ['ok', 'In sync with ' + names(f.peers.map(label))] : ['busy', 'Catching up with ' + names(f.peers.map(label))];
 // Draws a part only when it changed, so nothing typed or scrolled is lost.
@@ -262,14 +273,15 @@ function render() {
     if (main.dataset.v !== 'hello') {
       main.dataset.v = 'hello'; last = {};
       main.innerHTML = `<div class="hello"><h1>One folder.<br>Every laptop.</h1><p>Whatever anyone saves shows up on the others a second later, and one button commits it all to GitHub.</p>
+        <div id="setup"></div>
         <div class="pill"><button class="btn" data-do="new">Share a folder</button><button class="btn ghost" data-do="join">Join with a code</button></div>
         <div class="steps"><div><b>01</b><strong>Share</strong>Pick a folder on this laptop.</div><div><b>02</b><strong>Invite</strong>Your pals type a 4-digit code.</div><div><b>03</b><strong>Commit</strong>Anyone pushes to GitHub for everyone.</div></div></div>`;
     }
-    return;
+    return renderSetup();
   }
   if (main.dataset.v !== f.id) {
     main.dataset.v = f.id; last = {}; mode = '';
-    main.innerHTML = '<div class="wrap"><div class="head" id="head"></div><div id="bar"></div><div class="card"><h2 id="nowh"></h2><div id="compose"></div><div class="err" id="gerr"></div><div class="files" id="nowl"></div></div><div class="people" id="people"></div><div class="line" id="line"></div></div>';
+    main.innerHTML = '<div class="wrap"><div class="head" id="head"></div><div id="bar"></div><div id="setup"></div><div class="card"><h2 id="nowh"></h2><div id="compose"></div><div class="err" id="gerr"></div><div class="files" id="nowl"></div></div><div class="people" id="people"></div><div class="line" id="line"></div></div>';
   }
   const [d, text] = statusOf(f), inv = f.invite;
   put($('#head'), `<div class="t"><div class="status ${d === 'bad' ? 'bad' : ''}"><span class="dot ${d}"></span><span class="ell">${esc(text)}</span></div><h1>${esc(f.name)}</h1>
@@ -278,18 +290,51 @@ function render() {
     <button class="btn ghost" data-do="invite">${inv ? `Code <span class="mono" style="color:var(--pri-t);font-weight:600;letter-spacing:.08em">${inv.code}</span>` : 'Invite'}</button>
     <button class="icon" data-do="menu"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></button></div>`);
   put($('#bar'), d === 'busy' ? '<div class="bar"></div>' : '');
-  renderNow(); renderLine(f);
+  renderSetup(); renderNow(); renderLine(f);
+}
+
+function renderSetup() {
+  const el = $('#setup');
+  if (!el) return;
+  if (!U || U.checking) return put(el, '');
+  const t = U.task, busy = t?.running, doing = w => busy && t.what === w, rows = [];
+  const row = (cls, title, sub, btn) => `<div class="srow ${cls}"><span class="dot ${cls}"></span><div class="t"><b>${esc(title)}</b>${sub ? `<div class="s">${esc(sub)}</div>` : ''}</div>${btn || ''}</div>`;
+  if (busy) {
+    rows.push(row('busy', t.message, t.code ? 'GitHub\'s page is open in your browser. This finishes by itself once you approve there.' : '', t.what === 'github' ? '<button class="btn ghost" data-do="setup-cancel">Cancel</button>' : ''));
+    if (t.code) rows.push(`<div class="code"><div class="tiles">${[...t.code].map(c => c === '-' ? '<div class="dash">–</div>' : `<div>${esc(c)}</div>`).join('')}</div>
+      <div class="pill"><button class="btn" data-do="copy-code">Copy code</button><button class="btn ghost" data-url="https://github.com/login/device">Open GitHub</button></div></div>`);
+  }
+  if (!U.github && !doing('github')) {
+    const win = U.os === 'windows';
+    const [title, sub] = !U.git
+      ? ['Git is not installed', win ? 'Installs Git, which signs you in to GitHub the first time you push.' : 'Installs Git and GitHub CLI, then you sign in to GitHub in your browser.']
+      : ['Not signed in to GitHub', `${U.gh ? '' : 'Installs GitHub CLI, then '}Githost shows a code to type on github.com. Needed to push, and to connect a private repository.`];
+    rows.push(row('bad', title, sub + (U.os === 'linux' && (!U.git || !U.gh) ? ' Asks for your password to install.' : ''), `<button class="btn" data-do="fix" data-what="github" ${busy ? 'disabled' : ''}>${U.git ? 'Sign in' : 'Install'}</button>`));
+  }
+  if (U.firewall?.ok === false && !doing('firewall')) {
+    const sub = U.firewall.kind === 'windows' ? 'Adds a Windows Firewall rule for Githost; Windows asks for permission.' : `Opens Githost's two ports in ${U.firewall.kind}; asks for your password.`;
+    rows.push(row('bad', 'The firewall keeps the other laptops out', sub, `<button class="btn" data-do="fix" data-what="firewall" ${busy ? 'disabled' : ''}>Allow</button>`));
+  }
+  if (t && !busy && t.error && Date.now() - t.at < 300000) rows.push(row('bad', t.message, '', ''));
+  put(el, rows.length ? `<div class="card setup"><h2>This laptop</h2>${rows.join('')}</div>` : '');
+}
+async function setupTick() {
+  try { U = await api('/api/setup'); } catch { return; }
+  const t = U.task;
+  if (t && !t.running && t.at > seenTask) { if (seenTask) toast(t.message); seenTask = t.at; }
+  if (t?.running && !seenTask) seenTask = 1;
+  renderSetup();
 }
 
 function renderNow() {
-  const want = !G ? 'loading' : G.no_git ? 'nogit' : G.repo ? 'commit' : 'connect';
+  const want = !G ? 'loading' : G.no_git || U?.git === false ? 'nogit' : G.repo ? 'commit' : 'connect';
   const n = G?.changes?.length || 0, busy = !!G?.busy;
   if (mode !== want) {
     mode = want;
     $('#compose').innerHTML = {
       loading: '<div class="none">Loading…</div>',
-      nogit: `<h3>Git is not installed here</h3><p>Syncing works without it. To commit to GitHub, <button class="link" data-url="https://git-scm.com/downloads">get Git</button> and open this again.</p>`,
-      connect: `<h3>Connect a GitHub repository</h3><p>The files stay as they are and the history comes in beside them. The other laptops connect by themselves.</p>
+      nogit: `<h3>Git is not installed here</h3><p>Syncing works without it. To connect a repository and commit to GitHub, Githost installs it for you.</p><button class="btn" data-do="fix" data-what="github">Install Git</button>`,
+      connect: `<h3>Connect a GitHub repository</h3><p>An empty folder gets the repository's files. Files already here stay as they are and the history comes in beside them. The other laptops connect by themselves.</p>
         <div class="pill" style="width:100%"><input class="field" id="url" placeholder="owner/repo" spellcheck="false"><button class="btn" data-do="connect">Connect</button></div>`,
       commit: `<textarea class="field" id="msg"></textarea><div class="foot"><span class="who" id="ident"></span><kbd>Ctrl Enter</kbd><button class="btn" data-do="commit">Commit and push</button></div>`,
     }[want];
@@ -499,6 +544,9 @@ document.addEventListener('click', async e => {
     connect: () => run('/api/git/connect', { url: $('#url').value }),
     commit: async () => { if (await run('/api/git/commit', { message: $('#msg').value }) && $('#msg')) $('#msg').value = ''; },
     pull: () => run('/api/git/pull'), push: () => run('/api/git/push'),
+    fix: () => api('/api/setup/fix', { what: d.what }).then(setupTick, e => toast(e.message)),
+    'setup-cancel': () => api('/api/setup/cancel', {}).then(setupTick),
+    'copy-code': () => navigator.clipboard.writeText(U?.task?.code || '').then(() => toast('Copied'), () => toast('Select the code and copy it')),
   })[d.do]?.();
 });
 document.addEventListener('keydown', e => {
@@ -507,8 +555,9 @@ document.addEventListener('keydown', e => {
 });
 
 if (localPage) {
-  tick().then(gitTick);
+  tick().then(gitTick); setupTick();
   setInterval(tick, 1000);
+  setInterval(setupTick, 2000);
   setInterval(gitTick, 2500);
   setInterval(redraw, 30000);
 } else {

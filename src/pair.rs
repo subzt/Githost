@@ -129,17 +129,25 @@ pub fn join(code: &str, path: &str) -> Result<String, String> {
     }
     let peers: Vec<_> = app().peers.lock().unwrap().values().filter(|p| p.online() && p.inviting).cloned().collect();
     if peers.is_empty() {
+        if crate::setup::state()["firewall"]["ok"] == false {
+            return Err("No invite heard: this laptop's firewall keeps the others out. Choose Allow under This laptop, then try again.".into());
+        }
         return Err("No laptop on this network is inviting right now".into());
     }
     let (m, n, w) = setup(&code);
     let ask = |p: &net::Peer, target: String| net::request("GET", p.addr, &target, &[], Duration::from_secs(10)).and_then(Reply::json).ok();
-    let mut why = "That code does not match; check it with the laptop that invited you";
+    let mut why = "That code does not match; check it with the laptop that invited you".to_string();
+    let (mut answered, mut unreachable) = (false, Vec::new());
     for p in peers {
         let x = random_scalar();
         let big_x = x * G + w * m;
-        let Some(r) = ask(&p, format!("/p/pair/start?x={}", hex(big_x.compress().as_bytes()))) else { continue };
+        let Some(r) = ask(&p, format!("/p/pair/start?x={}", hex(big_x.compress().as_bytes()))) else {
+            unreachable.push(p.name.clone());
+            continue;
+        };
+        answered = true;
         if r["error"] == "No invite is open" {
-            why = "That invite has closed; ask for a new code";
+            why = "That invite has closed; ask for a new code".into();
         }
         // Of the invites open there, the one this code fits, if any.
         let fits = r["offers"].as_array().into_iter().flatten().find_map(|o| {
@@ -154,7 +162,15 @@ pub fn join(code: &str, path: &str) -> Result<String, String> {
         let fc = FolderCfg { id: id.to_string(), key: hex(&wrap(&wrapped, &key)), path: path.to_string(), ..Default::default() };
         return crate::api::add_folder(fc).map(|_| format!("Joined {}'s folder", p.name));
     }
-    Err(why.into())
+    // Heard on the network (its broadcasts reach this laptop) but nothing gets through to it.
+    if !answered && !unreachable.is_empty() {
+        why = format!(
+            "{} is inviting, but this laptop cannot connect to it: its firewall is blocking Githost. On {}, choose Allow under This laptop in Githost, then try again.",
+            unreachable.join(", "),
+            if unreachable.len() == 1 { "it" } else { "each" }
+        );
+    }
+    Err(why)
 }
 
 #[cfg(test)]

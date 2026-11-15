@@ -29,6 +29,12 @@ pub fn handle(req: &Req) -> Resp {
         ("GET", "/") => return Resp::Page(include_str!("ui.html")),
         ("GET", "/api/ping") => return Resp::Json(200, json!({"app": APP_TAG})),
         ("GET", "/api/state") => return Resp::Json(200, state()),
+        ("GET", "/api/setup") => return Resp::Json(200, crate::setup::state()),
+        ("POST", "/api/setup/fix") => return done(crate::setup::fix(&s("what"))),
+        ("POST", "/api/setup/cancel") => {
+            crate::setup::cancel();
+            return ok();
+        }
         ("POST", "/api/folders/new") => return done(add_folder(FolderCfg::new(&s("path")))),
         ("POST", "/api/folders/join") => return done(pair::join(&s("code"), &s("path"))),
         ("POST", "/api/folders/remove") => {
@@ -42,7 +48,7 @@ pub fn handle(req: &Req) -> Resp {
         ("POST", "/api/pick") => {
             return pick_folder(&s("title")).map_or_else(|e| Resp::err(500, e), |p| Resp::Json(200, json!({"path": p})))
         }
-        ("POST", "/api/open-url") if ["https://github.com/", "https://git-scm.com/"].iter().any(|p| s("url").starts_with(p)) => {
+        ("POST", "/api/open-url") if ["https://github.com/", "https://git-scm.com/", "https://cli.github.com/"].iter().any(|p| s("url").starts_with(p)) => {
             let _ = open::that_detached(s("url"));
             return ok();
         }
@@ -87,7 +93,14 @@ pub fn handle(req: &Req) -> Resp {
         "/api/git/log" => return Resp::Json(200, git::log(&f)),
         "/api/git/show" => return Resp::Json(200, git::show(&f, req.q("c"))),
         "/api/git/diff" => return Resp::Json(200, git::diff(&f, req.q("c"), req.q("path"))),
-        "/api/git/connect" => return done(git::connect(&f, &s("url"), true)),
+        "/api/git/connect" => {
+            // Kept on screen, not only in a toast: it usually needs something done first.
+            let r = git::connect(&f, &s("url"), true);
+            if let Err(e) = &r {
+                f.git.lock().unwrap().error = e.clone();
+            }
+            return done(r);
+        }
         "/api/git/commit" => return done(git::commit(&f, &s("message"))),
         "/api/git/pull" => return done(git::pull(&f)),
         "/api/git/push" => return done(git::push(&f)),
