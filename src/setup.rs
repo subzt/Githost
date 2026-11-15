@@ -98,7 +98,7 @@ fn check_tools() -> Value {
     let login = if gh { gh_login() } else { None };
     let github = git && (manager || (login.is_some() && gh_helper));
     let os = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
-    json!({"os": os, "git": git, "gh": gh, "login": login.unwrap_or_default(), "github": github, "manager": manager, "gh_helper": gh_helper})
+    json!({"os": os, "git": git, "gh": gh, "login": login.unwrap_or_default(), "github": github, "manager": manager, "gh_helper": gh_helper, "autostart": autostart()})
 }
 
 /// Whether the firewall lets the other laptops reach this one. "ok" is null when it cannot tell.
@@ -186,8 +186,74 @@ pub fn start() {
     });
 }
 
+/// Starting with the laptop, without a window: a desktop entry on Linux, a Run key on Windows.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn autostart_file() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("autostart/githost.desktop"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn autostart() -> bool {
+    autostart_file().is_some_and(|p| p.is_file())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    let file = autostart_file().ok_or("No home folder")?;
+    if !on {
+        return std::fs::remove_file(&file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e.to_string()) });
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+    let entry = format!("[Desktop Entry]\nType=Application\nName=Githost\nComment=Keeps shared folders in sync\nExec=\"{}\" --no-window\nX-GNOME-Autostart-enabled=true\n", exe.display());
+    std::fs::write(&file, entry).map_err(|e| e.to_string())
+}
+
+
+#[cfg(windows)]
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[cfg(windows)]
+pub fn autostart() -> bool {
+    output(quiet("reg").args(["query", RUN_KEY, "/v", "Githost"])).is_some_and(|(ok, _)| ok)
+}
+
+#[cfg(windows)]
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let r = match on {
+        true => output(quiet("reg").args(["add", RUN_KEY, "/v", "Githost", "/t", "REG_SZ", "/d", &format!("\"{}\" --no-window", exe.display()), "/f"])),
+        false => output(quiet("reg").args(["delete", RUN_KEY, "/v", "Githost", "/f"])),
+    };
+    match r {
+        Some((true, _)) => Ok(()),
+        Some((false, _)) if !on => Ok(()),
+        Some((false, t)) => Err(last_line(&t)),
+        None => Err("Windows' reg tool did not start".into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn autostart() -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_autostart(_on: bool) -> Result<(), String> {
+    Err("Add Githost under System Settings, General, Login Items".into())
+}
+
+/// Sets it and looks again at once, so the window shows it.
+pub fn set_autostart_now(on: bool) -> Result<(), String> {
+    let r = set_autostart(on);
+    refresh();
+    r
+}
+
 pub fn state() -> Value {
     let mut v = STATUS.lock().unwrap().clone().unwrap_or(json!({"checking": true}));
+
     v["firewall"] = FIREWALL.lock().unwrap().clone().unwrap_or(json!({"kind": "", "ok": null}));
     v["task"] = TASK.lock().unwrap().as_ref().map_or(Value::Null, |t| {
         json!({"what": t.what, "running": t.running, "error": t.error, "message": t.message, "code": t.code, "at": t.at})

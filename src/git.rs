@@ -92,8 +92,22 @@ pub fn web(remote: &str) -> (String, String) {
         .map_or((s.to_string(), String::new()), |rest| (rest.to_string(), format!("https://github.com/{}", rest)))
 }
 
+/// Git here leaves files exactly as they are: no line endings changed on the way in or out, and no
+/// "may be run" mark compared. The same bytes are on every laptop, Windows or Linux, so git must
+/// see the same thing on each, or one laptop shows every file as changed.
+fn settle_config(dir: &Path) {
+    for (k, v) in [("core.autocrlf", "false"), ("core.safecrlf", "false"), ("core.fileMode", "false")] {
+        if git(dir, &["config", "--local", "--get", k], false).ok().as_deref() != Some(v) {
+            let _ = git(dir, &["config", "--local", k, v], false);
+        }
+    }
+}
+
 pub fn run(f: Arc<Folder>) {
     let mut last_fetch = 0;
+    if f.root.join(".git").exists() {
+        settle_config(&f.root);
+    }
     while !f.gone() {
         refresh(&f);
         let st = f.git.lock().unwrap().clone();
@@ -213,6 +227,7 @@ pub fn connect(f: &Folder, url: &str, interactive: bool) -> Result<String, Strin
     let empty = std::fs::read_dir(dir).map_or(true, |rd| rd.flatten().all(|e| e.file_name() == crate::sync::SCRATCH));
     let take_files = empty && f.idx.lock().unwrap().files_and_bytes().0 == 0;
     if dir.join(".git").exists() {
+        settle_config(dir);
         let verb = if git(dir, &["remote", "get-url", "origin"], false).is_ok() { "set-url" } else { "add" };
         git(dir, &["remote", verb, "origin", &url], false)?;
         git(dir, &["fetch", "--quiet", "origin"], interactive)?;
@@ -220,6 +235,7 @@ pub fn connect(f: &Folder, url: &str, interactive: bool) -> Result<String, Strin
         // Not `git clone`, which will not go into a folder with anything in it (the sync's own
         // scratch folder counts).
         git(dir, &["init", "--quiet"], false)?;
+        settle_config(dir);
         git(dir, &["remote", "add", "origin", &url], false)?;
         if let Err(e) = git(dir, &["fetch", "--quiet", "origin"], interactive) {
             let _ = std::fs::remove_dir_all(dir.join(".git"));
@@ -259,6 +275,16 @@ pub fn commit(f: &Folder, message: &str) -> Result<String, String> {
     let (_b, dir) = (busy(f)?, &f.root);
     if !dir.join(".git").exists() {
         return Err("Connect a repository first".into());
+    }
+    // Someone else may have just committed these same files: start from their commit, so two
+    // people pressing Commit close together make one line of history, not two that clash.
+    if git(dir, &["remote", "get-url", "origin"], false).is_ok() && git(dir, &["fetch", "--quiet", "origin"], false).is_ok() {
+        let behind_only = git(dir, &["rev-parse", "-q", "--verify", "@{upstream}"], false).is_ok()
+            && git(dir, &["merge-base", "--is-ancestor", "HEAD", "@{upstream}"], false).is_ok()
+            && git(dir, &["rev-parse", "HEAD"], false).ok() != git(dir, &["rev-parse", "@{upstream}"], false).ok();
+        if behind_only {
+            let _ = git(dir, &["reset", "-q", "--mixed", "@{upstream}"], false);
+        }
     }
     git(dir, &["add", "-A"], false)?;
     if git(dir, &["diff", "--cached", "--quiet"], false).is_ok() {

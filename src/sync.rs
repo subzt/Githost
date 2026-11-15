@@ -114,6 +114,16 @@ pub fn glob(p: &[u8], s: &[u8]) -> bool {
     }
 }
 
+/// Whether a path can exist on Windows: none of its reserved letters or names, and no part ending
+/// in a dot or a space.
+pub fn windows_ok(p: &str) -> bool {
+    p.split('/').all(|part| {
+        let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+        !reserved && !part.ends_with(['.', ' ']) && !part.chars().any(|c| c < ' ' || "<>:\"|?*".contains(c))
+    })
+}
+
 pub fn run(f: Arc<Folder>) {
     while !f.gone() {
         scan(&f);
@@ -185,7 +195,11 @@ pub fn scan(f: &Folder) {
     *f.rules.lock().unwrap() = rules.clone();
     open.sort();
     open.dedup();
-    f.st.lock().unwrap().open = open;
+    {
+        let mut st = f.st.lock().unwrap();
+        st.open = open;
+        st.unportable = items.iter().filter(|i| !windows_ok(&i.path)).take(20).map(|i| i.path.clone()).collect();
+    }
     let me = app().me();
     // What looks changed, noted with the entry as it was; files are hashed outside the lock.
     let todo: Vec<_> = {
@@ -205,6 +219,16 @@ pub fn scan(f: &Folder) {
             _ => {
                 let is_dir = h == "dir";
                 ix.local_change(&me, &i.path, i.size, i.mtime, h, false);
+                // When it was saved is the file's own time, so a folder shared for the first time
+                // (or a file copied in) does not read as everything saved just now.
+                if let Some(e) = ix.entries.get_mut(&i.path).filter(|_| !is_dir && i.mtime > 0) {
+                    e.at = e.at.min(i.mtime as u64);
+                }
+                // Windows has no such mark, so there it stays as the others last said.
+                #[cfg(unix)]
+                if let (Some(e), Ok(md)) = (ix.entries.get_mut(&i.path), fs::metadata(folder_path(&f.root, &i.path))) {
+                    e.exec = !is_dir && std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o111 != 0;
+                }
                 if !is_dir {
                     f.note("changed", &i.path, &me);
                 }
@@ -264,7 +288,22 @@ pub fn verify(f: &Folder, req: &Req) -> bool {
 fn pull(f: &Folder, p: &Peer) -> Result<(), String> {
     let since = f.idx.lock().unwrap().since.get(&p.id).copied().unwrap_or(0);
     let target = format!("/p/{}/changes?since={}", f.id, since);
-    let v = net::request("GET", p.addr, &target, &sign(f, &target), Duration::from_secs(30)).and_then(net::Reply::json).map_err(|e| e.to_string())?;
+    let asked = now_ms();
+    let r = net::request_sealed("GET", p.addr, &target, &sign(f, &target), Duration::from_secs(30), &f.enc_key()).map_err(|e| e.to_string())?;
+    if r.status == 403 {
+        let mut st = f.st.lock().unwrap();
+        st.synced_with.remove(&p.id);
+        st.error = format!("{} no longer lets this laptop in: the folder's access was reset there. Join again with a new code from it.", p.name);
+        return Err("shut out".into());
+    }
+    match r.sealed {
+        true => f.st.lock().unwrap().plain.remove(&p.id),
+        false => f.st.lock().unwrap().plain.insert(p.id.clone()),
+    };
+    let v = r.json().map_err(|e| e.to_string())?;
+    if let Some(theirs) = v["now"].as_u64() {
+        f.st.lock().unwrap().clock.insert(p.id.clone(), theirs as i64 - ((asked + now_ms()) / 2) as i64);
+    }
     let seq = v["seq"].as_u64().ok_or("no changes in the answer")?;
     let mut upto = if seq < since { 0 } else { seq }; // below: its index started over, so take everything again
     crate::git::from_peer(f, p, &v["git"]);
@@ -273,7 +312,19 @@ fn pull(f: &Folder, p: &Peer) -> Result<(), String> {
     let entries: Vec<(String, Entry)> = serde_json::from_value(v["entries"].clone()).unwrap_or_default();
     let rules = f.rules.lock().unwrap().clone();
     let (mut pending, mut last_err) = (0, String::new());
-    for (path, re) in entries.iter().filter(|(p, _)| seq >= since && safe_path(p) && !ignored_path(&rules, p)) {
+    // On Windows, a name it cannot have, or one that differs from a file here only in capitals, is
+    // left with the others and said in the window, instead of stopping everything after it.
+    let fits = |path: &str| {
+        !cfg!(windows) || (windows_ok(path) && !f.idx.lock().unwrap().entries.iter().any(|(q, e)| !e.deleted && q != path && q.eq_ignore_ascii_case(path)))
+    };
+    let (ok, skipped): (Vec<_>, Vec<_>) = entries.iter().filter(|(p, _)| seq >= since && safe_path(p) && !ignored_path(&rules, p)).partition(|(p, e)| e.deleted || fits(p));
+    {
+        let mut st = f.st.lock().unwrap();
+        st.skipped.retain(|s| !entries.iter().any(|(p, _)| p == s));
+        st.skipped.extend(skipped.iter().map(|(p, _)| p.clone()));
+        st.skipped.truncate(50);
+    }
+    for (path, re) in ok {
         if let Err(e) = step(f, p, path, re) {
             (pending, last_err, upto) = (pending + 1, format!("{}: {}", path, e), upto.min(re.seq.saturating_sub(1)));
         }
@@ -447,6 +498,10 @@ fn step(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<(), String> {
                 }
                 return Err(format!("cannot write (open in another program?): {}", e));
             }
+            #[cfg(unix)]
+            if re.is_file() && re.exec {
+                let _ = fs::set_permissions(&full, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+            }
             let mt = if re.is_file() { fs::metadata(&full).map_or(re.mtime, |m| mtime(&m)) } else { 0 };
             ix.take_remote(path, re, mt);
             if re.is_file() {
@@ -489,7 +544,7 @@ fn fetch(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<PathBuf, String
         Some(src) => hash_copy(&mut File::open(src)?, Some(&mut out), None),
         None => {
             let target = format!("/p/{}/file?path={}&hash={}", f.id, url_encode(path), re.hash);
-            let r = net::request("GET", p.addr, &target, &sign(f, &target), Duration::from_secs(60))?;
+            let r = net::request_sealed("GET", p.addr, &target, &sign(f, &target), Duration::from_secs(60), &f.enc_key())?;
             if r.status != 200 {
                 return Err(io::Error::other(format!("{} does not have this version now", p.name)));
             }

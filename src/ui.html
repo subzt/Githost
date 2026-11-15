@@ -54,7 +54,7 @@ input, textarea { font: inherit; color: inherit; }
 @keyframes pulse { 50% { opacity: .25; } }
 
 main { min-width: 0; min-height: 0; overflow-y: auto; }
-.wrap { max-width: 860px; margin: 0 auto; padding: 0 40px 56px; }
+.wrap { max-width: 980px; margin: 0 auto; padding: 0 40px 56px; }
 .head { padding: 28px 0 20px; display: flex; gap: 20px; align-items: flex-end; position: sticky; top: 0; background: var(--bg); z-index: 2; border-bottom: 1px solid var(--line); margin-bottom: 20px; }
 .head .t { flex: 1; min-width: 0; }
 .status { display: flex; align-items: center; gap: 8px; color: var(--ink2); font-size: 13px; }
@@ -149,6 +149,51 @@ pre .a { background: var(--add); } pre .d { background: var(--del); } pre .h { c
 .hrow .t { flex: 1; min-width: 0; } .hrow .w { color: var(--ink3); font-size: 12px; white-space: nowrap; }
 .hrow .sub { color: var(--ink3); font-size: 12px; }
 .tr[data-hist] { cursor: pointer; }
+/* The project page: tabs, then a table of files as a repository's front page has. */
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: -8px 0 18px; }
+.tabs button { padding: 8px 12px 9px; border-bottom: 2px solid transparent; margin-bottom: -1px; color: var(--ink2); display: flex; align-items: center; gap: 7px; border-radius: 4px 4px 0 0; }
+.tabs button:hover { background: var(--soft2); color: var(--ink); }
+.tabs button.on { border-bottom-color: #d9772b; color: var(--ink); font-weight: 600; }
+.tabs .n { font: 600 11.5px var(--text); background: var(--soft2); color: var(--ink2); border-radius: 9px; padding: 1px 7px; }
+.tabs .sp { flex: 1; }
+.wrap > section { display: none; }
+.wrap[data-tab="code"] > section[data-t="code"], .wrap[data-tab="changes"] > section[data-t="changes"], .wrap[data-tab="activity"] > section[data-t="activity"] { display: block; }
+.rbar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; min-width: 0; }
+.crumbs { font-size: 15px; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
+.crumbs button { color: var(--pri-t); font-weight: 600; } .crumbs button:hover { text-decoration: underline; }
+.crumbs .sep { color: var(--ink3); } .crumbs .cur { font-weight: 600; }
+.rbar .r { margin-left: auto; display: flex; gap: 8px; align-items: center; flex: none; color: var(--ink3); font-size: 12.5px; }
+.branch { display: inline-flex; align-items: center; gap: 6px; background: var(--soft); border: 1px solid var(--line); border-radius: 5px; padding: 4px 10px; font-weight: 600; font-size: 13px; flex: none; }
+.ftable { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.frow { display: grid; grid-template-columns: minmax(120px, 34%) 1fr auto; align-items: center; gap: 14px; padding: 8px 14px; border-top: 1px solid var(--line); font-size: 13.5px; }
+.frow:first-child { border-top: 0; }
+.frow[data-go], .frow[data-view] { cursor: pointer; } .frow[data-go]:hover, .frow[data-view]:hover { background: var(--soft); }
+.frow .nm { display: flex; align-items: center; gap: 9px; min-width: 0; } .frow .nm svg { flex: none; color: var(--ink3); } .frow.d .nm svg { color: #6b93c9; }
+.frow[data-go]:hover .nm span, .frow[data-view]:hover .nm span { color: var(--pri-t); text-decoration: underline; }
+.frow .by { color: var(--ink2); display: flex; align-items: center; gap: 7px; min-width: 0; } .frow .wh { color: var(--ink3); font-size: 12.5px; white-space: nowrap; text-align: right; }
+.fhead { background: var(--soft); grid-template-columns: 1fr auto; color: var(--ink2); }
+.fhead .by b { color: var(--ink); font-weight: 600; }
+.st { font: 600 11px var(--mono); border-radius: 3px; padding: 0 5px; flex: none; } .st.M { color: #8a5a12; background: #f8ecd4; } .st.A { color: var(--ok); background: #e2f1e6; } .st.D { color: var(--bad); background: var(--bad-bg); }
+.readme { margin-top: 18px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+.readme > h2 { font-size: 12.5px; font-weight: 600; margin: 0; padding: 10px 16px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 8px; }
+.md { padding: 8px 28px 24px; line-height: 1.6; overflow-wrap: anywhere; }
+.md h1, .md h2 { font-family: var(--display); border-bottom: 1px solid var(--line); padding-bottom: 6px; margin: 22px 0 12px; letter-spacing: -.01em; } .md h1 { font-size: 26px; } .md h2 { font-size: 20px; }
+.md h3 { font-size: 16.5px; margin: 20px 0 8px; } .md h4 { font-size: 14px; margin: 16px 0 6px; }
+.md p, .md ul, .md ol, .md blockquote, .md table { margin: 0 0 12px; } .md ul, .md ol { padding-left: 26px; } .md li { margin: 3px 0; }
+.md code { font: 12.5px var(--mono); background: var(--soft2); border-radius: 3px; padding: 1px 5px; }
+.md pre { max-height: none; padding: 12px 14px; } .md pre code { background: none; padding: 0; white-space: pre; }
+.md blockquote { border-left: 3px solid var(--line); padding-left: 14px; color: var(--ink2); }
+.md a { color: var(--pri-t); } .md img { max-width: 100%; border-radius: 4px; } .md hr { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
+.md table { border-collapse: collapse; display: block; overflow-x: auto; } .md td, .md th { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; } .md th { background: var(--soft); }
+.fview { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.fview .top { display: flex; align-items: center; gap: 12px; padding: 8px 14px; background: var(--soft); border-bottom: 1px solid var(--line); font-size: 12.5px; color: var(--ink2); }
+.fview .top .r { margin-left: auto; display: flex; gap: 8px; }
+.btn.sm { padding: 3px 10px; font-size: 12.5px; }
+.src { margin: 0; border: 0; border-radius: 0; background: var(--panel); max-height: none; counter-reset: ln; padding: 6px 0; }
+.src span { padding: 0 14px 0 0; } .src span::before { counter-increment: ln; content: counter(ln); display: inline-block; width: 52px; padding-right: 14px; margin-right: 12px; text-align: right; color: var(--ink3); user-select: none; }
+.pic { padding: 24px; text-align: center; background: repeating-conic-gradient(var(--soft) 0 25%, var(--panel) 0 50%) 0 0 / 18px 18px; } .pic img { max-width: 100%; max-height: 70vh; }
+.notice { display: flex; gap: 10px; align-items: flex-start; background: #fbf3df; border: 1px solid #ecd9a6; color: #6b4e12; border-radius: 6px; padding: 9px 14px; font-size: 13px; margin-bottom: 14px; }
+.sw { display: flex; align-items: center; gap: 10px; cursor: pointer; } .sw input { width: 16px; height: 16px; accent-color: var(--pri-t); }
 
 .hello { max-width: 720px; margin: 0 auto; padding: 14vh 40px 40px; }
 .hello h1 { font-size: 40px; margin: 0 0 14px; }
@@ -295,7 +340,7 @@ function render() {
   }
   if (main.dataset.v !== f.id) {
     main.dataset.v = f.id; last = {}; mode = '';
-    main.innerHTML = '<div class="wrap"><div class="head" id="head"></div><div id="bar"></div><div id="setup"></div><div id="working"></div><div class="card"><h2 id="nowh"></h2><div id="compose"></div><div class="err" id="gerr"></div><div class="files" id="nowl"></div></div><div class="people" id="people"></div><div class="line" id="line"></div></div>';
+    main.innerHTML = '<div class="wrap"><div class="head" id="head"></div><div id="bar"></div><div id="setup"></div><div id="warn"></div><nav class="tabs" id="tabs"></nav><section data-t="code"><div id="working"></div><div id="code"></div></section><section data-t="changes"><div class="card"><h2 id="nowh"></h2><div id="compose"></div><div class="err" id="gerr"></div><div class="files" id="nowl"></div></div></section><section data-t="activity"><div class="people" id="people"></div><div class="line" id="line"></div></section></div>';
   }
   const [d, text] = statusOf(f), inv = f.invite;
   put($('#head'), `<div class="t"><div class="status ${d === 'bad' ? 'bad' : ''}"><span class="dot ${d}"></span><span class="ell">${esc(text)}</span></div><h1>${esc(f.name)}</h1>
@@ -304,7 +349,133 @@ function render() {
     <button class="btn ghost" data-do="invite">${inv ? `Code <span class="mono" style="color:var(--pri-t);font-weight:600;letter-spacing:.08em">${inv.code}</span>` : 'Invite'}</button>
     <button class="icon" data-do="menu"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></button></div>`);
   put($('#bar'), d === 'busy' ? '<div class="bar"></div>' : '');
-  renderSetup(); renderWorking(f); renderNow(); renderLine(f);
+  // Tabs, as a repository's page has them; the counts say where there is something to do.
+  const nCh = G?.changes?.length || 0, wrap = $('.wrap', main);
+  if (!['code', 'changes', 'activity'].includes(tab)) tab = 'code';
+  wrap.dataset.tab = tab;
+  const tb = (id, label, n) => `<button class="${tab === id ? 'on' : ''}" data-tab="${id}">${label}${n ? `<span class="n">${n}</span>` : ''}</button>`;
+  put($('#tabs'), tb('code', 'Files') + tb('changes', G?.repo ? 'Changes' : 'GitHub', nCh) + tb('activity', 'Activity', L?.commits?.length) + `<span class="sp"></span><button data-do="history">History</button>`);
+  const warn = [];
+  if (f.plain?.length) warn.push(`${names(f.plain.map(label))} ${f.plain.length > 1 ? 'are' : 'is'} on an older Githost, so what you exchange is not encrypted. Update Githost there.`);
+  if (f.skipped?.length) warn.push(`${plural(f.skipped.length, 'file')} from the others cannot be kept on this system under ${f.skipped.length > 1 ? 'their names' : 'its name'} (${f.skipped.slice(0, 3).map(base).join(', ')}${f.skipped.length > 3 ? '…' : ''}). Rename ${f.skipped.length > 1 ? 'them' : 'it'} on the laptop ${f.skipped.length > 1 ? 'they come' : 'it comes'} from.`);
+  if (f.unportable?.length) warn.push(`Windows laptops cannot take ${f.unportable.length > 1 ? 'these names' : 'this name'}: ${f.unportable.slice(0, 3).map(base).join(', ')}${f.unportable.length > 3 ? '…' : ''}. Avoid < > : " | ? * and names ending in a dot.`);
+  put($('#warn'), warn.map(w => `<div class="notice"><span>⚠</span><span>${esc(w)}</span></div>`).join(''));
+  renderSetup(); renderWorking(f); renderCode(f); renderNow(); renderLine(f);
+}
+
+// ----- Files: the folder as a repository's front page shows it -----
+let T = null, cwd = '', viewing = null, readme = { key: '', text: null }, tab = keep('tab') || 'code', showSrc = false;
+const ICON = { dir: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  file: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5"/></svg>' };
+const crumbs = (path, isFile) => {
+  const parts = path ? path.split('/') : [], f = folder();
+  return `<div class="crumbs"><button data-go="">${esc(f.name)}</button>${parts.map((p, i) => `<span class="sep">/</span>${i === parts.length - 1 ? `<span class="cur">${esc(p)}</span>` : `<button data-go="${esc(parts.slice(0, i + 1).join('/'))}">${esc(p)}</button>`}`).join('')}${isFile ? '' : '<span class="sep">/</span>'}</div>`;
+};
+// Just enough Markdown for a README: headings, lists, code, quotes, tables, links and pictures.
+function md(src, dir) {
+  const f = folder(), pic = u => /^https?:/.test(u) ? u : `/api/raw?f=${f.id}&path=${encodeURIComponent(((dir ? dir + '/' : '') + u).replace(/^\.\//, ''))}`;
+  const inline = t => esc(t)
+    .replace(/&#60;img\s[^]*?src=&#34;([^&]+)&#34;[^]*?&#62;/g, (m, u) => { const w = /width=&#34;(\d+)&#34;/.exec(m); return `<img src="${pic(u)}"${w ? ` width="${w[1]}"` : ''}>`; })
+    .replace(/&#60;br\s*\/?&#62;/g, '<br>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, a, u) => `<img alt="${a}" src="${pic(u)}">`)
+    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/(^|[\s(])\*([^*\s][^*]*)\*/g, '$1<i>$2</i>');
+  const lines = src.replace(/\r/g, '').split('\n'), out = [];
+  let i = 0, para = [];
+  const flush = () => { if (para.length) { out.push(`<p>${inline(para.join(' '))}</p>`); para = []; } };
+  while (i < lines.length) {
+    const l = lines[i];
+    if (/^```/.test(l)) { flush(); const code = []; i++; while (i < lines.length && !/^```/.test(lines[i])) code.push(lines[i++]); i++; out.push(`<pre><code>${esc(code.join('\n'))}</code></pre>`); continue; }
+    const h = /^(#{1,4})\s+(.*)$/.exec(l);
+    if (h) { flush(); out.push(`<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`); i++; continue; }
+    if (/^\s*(---+|\*\*\*+)\s*$/.test(l)) { flush(); out.push('<hr>'); i++; continue; }
+    if (/^\s*\|.*\|\s*$/.test(l) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1] || '')) {
+      flush(); const row = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+      const head = row(l), body = []; i += 2;
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) body.push(row(lines[i++]));
+      out.push(`<table><tr>${head.map(c => `<th>${inline(c)}</th>`).join('')}</tr>${body.map(r => `<tr>${r.map(c => `<td>${inline(c)}</td>`).join('')}</tr>`).join('')}</table>`); continue;
+    }
+    if (/^\s*>\s?/.test(l)) { flush(); const q = []; while (i < lines.length && /^\s*>\s?/.test(lines[i])) q.push(lines[i++].replace(/^\s*>\s?/, '')); out.push(`<blockquote>${inline(q.join(' '))}</blockquote>`); continue; }
+    const li = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(l);
+    if (li) {
+      flush(); const ol = /\d/.test(li[2]), items = [];
+      while (i < lines.length) {
+        const m = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(lines[i]);
+        if (m) { items.push(m[3]); i++; }
+        else if (/^\s{2,}\S/.test(lines[i]) && items.length) { items[items.length - 1] += ' ' + lines[i].trim(); i++; }
+        else if (!lines[i].trim() && /^(\s*)([-*+]|\d+[.)])\s+|^\s{2,}\S/.test(lines[i + 1] || '')) i++;
+        else break;
+      }
+      out.push(`<${ol ? 'ol' : 'ul'}>${items.map(x => `<li>${inline(x)}</li>`).join('')}</${ol ? 'ol' : 'ul'}>`); continue;
+    }
+    if (!l.trim()) { flush(); i++; continue; }
+    para.push(l.trim()); i++;
+  }
+  flush();
+  return out.join('');
+}
+function renderCode(f) {
+  const el = $('#code'); if (!el) return;
+  if (!T) return put(el, '<div class="none">Loading…</div>');
+  const changed = new Map((G?.changes || []).map(c => [c.path, c.kind === 'new' ? 'A' : c.kind === 'deleted' ? 'D' : 'M']));
+  // Other people only: what you are on yourself, you know.
+  const live = new Map(); for (const w of (f.working || []).filter(w => !w.mine)) live.set(w.path, (live.get(w.path) || new Set()).add(w.who));
+  const branch = G?.branch ? `<span class="branch"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="8" r="2.2"/><path d="M6 7.2v9.6M18 10.2c0 4-6 3-12 5"/></svg>${esc(G.branch)}</span>` : '';
+  if (viewing) {
+    const v = viewing, e = T.entries.find(x => x.p === v.path), d = v.data, isMd = /\.(md|markdown)$/i.test(v.path);
+    const meta = !d ? 'Loading…' : d.error ? esc(d.error) : `${d.text != null ? plural(d.text.split('\n').length - (d.text.endsWith('\n') ? 1 : 0), 'line') + ' · ' : ''}${size(d.size)}${e ? ` · last saved by ${esc(who(e.by))} ${ago(e.at)}` : ''}`;
+    const body = !d || d.error ? '' : d.image ? `<div class="pic"><img src="/api/raw?f=${f.id}&path=${encodeURIComponent(v.path)}&v=${T.seq}"></div>`
+      : d.binary ? '<div class="none" style="padding:24px 16px">Not text, so there is nothing to show. Open the folder to use it.</div>'
+      : isMd && !showSrc ? `<div class="md">${md(d.text, v.path.split('/').slice(0, -1).join('/'))}</div>`
+      : `<pre class="src">${d.text.replace(/\n$/, '').split('\n').map(l => `<span>${esc(l) || ' '}</span>`).join('')}</pre>${d.cut ? '<div class="none" style="padding:10px 16px">Only the first megabyte is shown.</div>' : ''}`;
+    const st = changed.get(v.path), on = live.get(v.path);
+    return put(el, `<div class="rbar">${branch}${crumbs(v.path, true)}</div>
+      <div class="fview"><div class="top">${e ? av(e.by, 'sm') : ''}<span class="ell">${meta}</span>${st ? `<span class="st ${st}">${{ M: 'changed', A: 'new', D: 'deleted' }[st]}</span>` : ''}${on ? `<span class="live"></span><span>${esc(names([...on].map(who)))} on it now</span>` : ''}
+        <span class="r">${isMd && d?.text != null ? `<button class="btn ghost sm" data-do="src">${showSrc ? 'Preview' : 'Source'}</button>` : ''}<button class="btn ghost sm" data-hist="${esc(v.path)}">History</button></span></div>${body}</div>`);
+  }
+  const pre = cwd ? cwd + '/' : '', kids = new Map();
+  for (const e of T.entries) {
+    if (!e.p.startsWith(pre)) continue;
+    const rest = e.p.slice(pre.length), i = rest.indexOf('/'), name = i < 0 ? rest : rest.slice(0, i);
+    let k = kids.get(name);
+    if (!k) kids.set(name, k = { name, dir: false, at: 0, by: '', size: 0, n: 0 });
+    if (i >= 0 || e.d) k.dir = true;
+    if (!e.d) { k.n++; k.size += e.s; if (e.at >= k.at) { k.at = e.at; k.by = e.by; k.last = e.p; } }
+  }
+  const list = [...kids.values()].sort((a, b) => b.dir - a.dir || a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const newest = list.filter(k => k.at).sort((a, b) => b.at - a.at)[0], c0 = L?.commits?.[0];
+  const head = c0 && !cwd ? `<div class="frow fhead"><span class="by">${av(c0.author, 'sm')}<b>${esc(c0.author)}</b><span class="ell">${esc(c0.subject)}</span></span><span class="wh"><span class="mono">${c0.hash.slice(0, 7)}</span> · ${ago(c0.at)} · <button class="link" data-tab="activity">${plural(L.commits.length, 'commit')}</button></span></div>`
+    : newest ? `<div class="frow fhead"><span class="by">${av(newest.by, 'sm')}<b>${esc(who(newest.by))}</b><span class="ell">saved ${esc(base(newest.last))}</span></span><span class="wh">${ago(newest.at)}</span></div>` : '';
+  const up = cwd ? `<div class="frow d" data-go="${esc(cwd.split('/').slice(0, -1).join('/'))}"><span class="nm">${ICON.dir}<span>..</span></span><span></span><span></span></div>` : '';
+  const rows = list.map(k => {
+    const path = pre + k.name, under = path + '/';
+    const st = k.dir ? ([...changed.keys()].some(p => p.startsWith(under)) ? 'M' : '') : changed.get(path);
+    const on = k.dir ? [...live].filter(([p]) => p.startsWith(under)).flatMap(([, s]) => [...s]) : [...(live.get(path) || [])];
+    return `<div class="frow ${k.dir ? 'd' : ''}" ${k.dir ? 'data-go' : 'data-view'}="${esc(path)}"><span class="nm">${k.dir ? ICON.dir : ICON.file}<span class="ell">${esc(k.name)}</span>${st ? `<span class="st ${st}" title="${{ M: 'Changed since the last commit', A: 'New since the last commit', D: 'Deleted' }[st]}">${st}</span>` : ''}</span>
+      <span class="by">${on.length ? `<span class="live"></span><span class="ell" style="color:var(--ok)">${esc(names([...new Set(on)].map(who)))} working on ${k.dir ? 'files here' : 'it'}</span>` : k.at ? `${av(k.by, 'sm')}<span class="ell">${esc(who(k.by))}${k.dir ? ` · ${plural(k.n, 'file')}` : ''}</span>` : `<span class="dim">${k.dir ? 'empty' : ''}</span>`}</span>
+      <span class="wh">${k.at ? ago(k.at) : ''}</span></div>`;
+  }).join('');
+  const rd = list.find(k => !k.dir && /^readme(\.(md|markdown|txt))?$/i.test(k.name));
+  const key = rd ? `${f.id}:${pre}${rd.name}:${rd.at}:${rd.size}` : '';
+  if (key !== readme.key) {
+    readme = { key, text: null, name: rd?.name };
+    if (rd) api(`/api/file?f=${f.id}&path=${encodeURIComponent(pre + rd.name)}`).then(d => { if (readme.key === key) { readme.text = d.text ?? ''; render(); } }, () => {});
+  }
+  const count = T.entries.filter(e => !e.d).length;
+  put(el, `<div class="rbar">${branch}${crumbs(cwd)}<span class="r">${G?.repo_web ? `<button class="link" data-url="${esc(G.repo_web)}">${esc(G.repo_name)} on GitHub</button> · ` : ''}${plural(count, 'file')}</span></div>
+    <div class="ftable">${head}${up}${rows || '<div class="none" style="padding:22px 16px">Nothing here yet. Put files in the folder, or connect a GitHub repository under the next tab.</div>'}</div>
+    ${rd && readme.text != null ? `<div class="readme"><h2>${ICON.file}${esc(rd.name)}</h2><div class="md">${/\.txt$/i.test(rd.name) ? `<pre>${esc(readme.text)}</pre>` : md(readme.text, cwd)}</div></div>` : ''}`);
+}
+async function treeTick() {
+  const f = folder(); if (!f) return;
+  try { const t = await api(`/api/tree?f=${f.id}&seq=${T?.seq ?? ''}`); if (f.id !== sel) return; if (!t.same) { T = t; if (viewing) openFile(viewing.path, true); render(); } } catch {}
+}
+async function openFile(path, quiet) {
+  if (!quiet) { viewing = { path, data: null }; showSrc = false; render(); $('#main').scrollTop = 0; }
+  const d = await api(`/api/file?f=${sel}&path=${encodeURIComponent(path)}`).catch(e => ({ error: e.message }));
+  if (viewing?.path === path) { viewing.data = d; render(); }
 }
 
 // Who is on which file right now. Two people on one file is shown in red, and said once.
@@ -313,7 +484,7 @@ let clashSaid = new Set();
 function renderWorking(f) {
   const byFile = new Map();
   for (const w of f.working || []) { if (!byFile.has(w.path)) byFile.set(w.path, []); byFile.get(w.path).push(w); }
-  const rows = [...byFile].sort((x, y) => Math.max(...y[1].map(w => w.at)) - Math.max(...x[1].map(w => w.at))).slice(0, 12).map(([path, ws]) => {
+  const rows = [...byFile].sort((x, y) => Math.max(...y[1].map(w => w.at)) - Math.max(...x[1].map(w => w.at))).slice(0, 6).map(([path, ws]) => {
     const clash = new Set(ws.map(w => w.who)).size > 1, mine = ws.some(w => w.mine);
     const people = [...new Set(ws.map(w => w.who))];
     const how = clash ? (mine ? `${names(people.filter(n => n !== S.device.name).map(label))} and you` : names(people.map(label))) + ' at once'
@@ -467,7 +638,7 @@ async function loadLog() {
   try { const l = await api('/api/git/log?f=' + id); if (id === sel) { L = l; render(); } } catch {}
 }
 function select(id) {
-  sel = id; keep('sel', id); G = L = null; open = {}; render(); gitTick();
+  sel = id; keep('sel', id); G = L = T = null; cwd = ''; viewing = null; open = {}; render(); gitTick(); treeTick();
 }
 const redraw = () => { delete last.line; render(); };
 
@@ -551,10 +722,12 @@ function settingsSheet() {
     <div class="set"><div class="k">Laptops by address</div><p style="margin:0 0 10px;font-size:13px">For networks that keep laptops from finding each other. This one is at <span class="mono">${esc(S.addresses.join(', ') || 'no address')}</span>.</p>
       <div class="row"><input class="field mono" id="ad" placeholder="192.168.1.20" spellcheck="false"><button class="btn ghost" id="add">Add</button></div>
       ${S.manual.map(m => `<div class="file"><span class="mono">${esc(m)}</span><button class="link" style="margin-left:auto" data-rm="${esc(m)}">Remove</button></div>`).join('')}</div>
+    <div class="set"><div class="k">Starting</div><label class="sw"><input type="checkbox" id="auto" ${U?.autostart ? 'checked' : ''}><span>Start Githost when this laptop starts, without its window</span></label></div>
     <p style="margin:14px 0 0;font-size:12.5px">Githost ${esc(S.version)} keeps syncing after its window closes; opening it again brings the window back.</p>
     <div class="foot"><button class="btn ghost" id="quit">Quit Githost</button><button class="btn" data-close>Done</button></div>`, (sh, close, fail) => {
     const post = (path, body, done) => api(path, body).then(() => { done && toast(done); close(); tick(); }, fail);
     $('#sv', sh).onclick = () => post('/api/device', { name: $('#nm', sh).value }, 'Saved');
+    $('#auto', sh).onchange = e => api('/api/setup/autostart', { on: e.target.checked }).then(() => { toast(e.target.checked ? 'Githost will start with this laptop' : 'Githost will not start by itself'); setupTick(); }, err => { e.target.checked = !e.target.checked; fail(err); });
     $('#add', sh).onclick = () => post('/api/peers/add', { addr: $('#ad', sh).value }, 'Added');
     sh.querySelectorAll('[data-rm]').forEach(b => b.onclick = () => post('/api/peers/remove', { addr: b.dataset.rm }));
     $('#quit', sh).onclick = async () => { await api('/api/quit', {}); document.body.innerHTML = '<div class="hello"><h1>Githost<br>has quit.</h1><p>Open it again to keep syncing.</p></div>'; window.close(); };
@@ -562,7 +735,7 @@ function settingsSheet() {
 }
 function menu(anchor) {
   const f = folder(), r = anchor.getBoundingClientRect();
-  document.body.insertAdjacentHTML('beforeend', `<div class="menu" style="top:${r.bottom + 6}px;right:${Math.max(8, innerWidth - r.right)}px"><button data-do="open">Open folder</button><button data-do="history">History</button><button data-do="invite">${f.invite ? 'Show the invite' : 'Invite'}</button><button data-m class="danger">Stop syncing this folder</button></div>`);
+  document.body.insertAdjacentHTML('beforeend', `<div class="menu" style="top:${r.bottom + 6}px;right:${Math.max(8, innerWidth - r.right)}px"><button data-do="open">Open folder</button><button data-do="history">History</button><button data-do="rekey">Reset access…</button><button data-do="invite">${f.invite ? 'Show the invite' : 'Invite'}</button><button data-m class="danger">Stop syncing this folder</button></div>`);
   const m = document.body.lastElementChild;
   setTimeout(() => document.addEventListener('click', () => m.remove(), { once: true }));
   $('[data-m]', m).onclick = () => sheet(`<h3>Stop syncing ${esc(f.name)}?</h3><p>The files stay on this laptop. Changes stop going to and coming from the others.</p>${buttons('Stop syncing', true)}`, (sh, close) => {
@@ -577,12 +750,15 @@ async function run(path, body) {
 }
 
 document.addEventListener('click', async e => {
-  const t = e.target.closest('[data-restore],[data-hist],[data-f],[data-dir],[data-do],[data-url],[data-c],[data-file]'), d = t?.dataset;
+  const t = e.target.closest('[data-restore],[data-hist],[data-tab],[data-go],[data-view],[data-f],[data-dir],[data-do],[data-url],[data-c],[data-file]'), d = t?.dataset;
   if (!t) return;
   if (d.restore) {
     try { toast((await api('/api/restore', { f: sel, path: d.path, hash: d.restore })).message); document.querySelectorAll('.shade').forEach(x => x.remove()); tick(); } catch (err) { toast(err.message); }
     return;
   }
+  if (d.tab) { tab = d.tab; keep('tab', tab); return render(); }
+  if (d.go !== undefined) { cwd = d.go; viewing = null; tab = 'code'; render(); $('#main').scrollTop = 0; return; }
+  if (d.view !== undefined) return openFile(d.view);
   if (d.hist !== undefined) { document.querySelectorAll('.shade').forEach(x => x.remove()); return historySheet(d.hist); }
   if (d.f) return d.f !== sel && select(d.f);
   if (d.dir) { closed.has(d.dir) ? closed.delete(d.dir) : closed.add(d.dir); delete last.nowl; return redraw(); }
@@ -607,6 +783,9 @@ document.addEventListener('click', async e => {
     connect: () => run('/api/git/connect', { url: $('#url').value }),
     commit: async () => { if (await run('/api/git/commit', { message: $('#msg').value }) && $('#msg')) $('#msg').value = ''; },
     pull: () => run('/api/git/pull'), push: () => run('/api/git/push'), history: () => historySheet(''),
+    src: () => { showSrc = !showSrc; render(); },
+    rekey: () => sheet(`<h3>Reset who has access to ${esc(f.name)}?</h3><p>Every other laptop is shut out of this folder at once. Their files stay with them, and nothing more is exchanged until they join again with a new code from here. Use this when a laptop should no longer have the folder.</p>${buttons('Reset access', true)}`,
+      (sh, close, fail) => $('#go', sh).onclick = () => { $('#go', sh).disabled = true; api('/api/folders/rekey', { f: f.id }).then(() => { close(); toast('Access reset. Invite the laptops that should have it.'); tick(); }, fail); }),
     fix: () => api('/api/setup/fix', { what: d.what }).then(setupTick, e => toast(e.message)),
     'setup-cancel': () => api('/api/setup/cancel', {}).then(setupTick),
     'copy-code': () => navigator.clipboard.writeText(U?.task?.code || '').then(() => toast('Copied'), () => toast('Select the code and copy it')),
@@ -621,6 +800,7 @@ if (localPage) {
   tick().then(gitTick); setupTick();
   setInterval(tick, 1000);
   setInterval(setupTick, 2000);
+  setInterval(treeTick, 2500);
   setInterval(gitTick, 2500);
   setInterval(redraw, 30000);
 } else {

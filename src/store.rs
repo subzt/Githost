@@ -68,6 +68,9 @@ pub struct Entry {
     /// on a version before 0.8.
     #[serde(default)]
     pub at: u64,
+    /// The file may be run (a script), where the system has such a mark.
+    #[serde(default)]
+    pub exec: bool,
 }
 
 impl Entry {
@@ -204,6 +207,14 @@ pub struct Status {
     pub missing: std::collections::HashSet<String>,
     /// The files each other laptop has open, and when it said so.
     pub others_open: HashMap<String, (Vec<String>, u64)>,
+    /// How far ahead of this laptop's clock each other laptop's is, in ms.
+    pub clock: HashMap<String, i64>,
+    /// Files the others have that cannot exist under their name on this system.
+    pub skipped: Vec<String>,
+    /// Laptops that answered without encryption (a version before 0.8).
+    pub plain: std::collections::HashSet<String>,
+    /// Files here whose names a Windows laptop cannot take.
+    pub unportable: Vec<String>,
 }
 
 pub struct Folder {
@@ -256,6 +267,11 @@ impl Folder {
         if let Ok(f) = fs::File::options().write(true).open(self.kept_dir.join(hash)) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
+    }
+
+    /// The key replies about this folder are encrypted with, made from the folder's key.
+    pub fn enc_key(&self) -> [u8; 32] {
+        crate::unhex(&crate::hmac(&self.key, "githost enc v1")).and_then(|k| k.try_into().ok()).unwrap_or([0; 32])
     }
 
     pub fn kept(&self, hash: &str) -> Option<PathBuf> {
@@ -388,6 +404,28 @@ impl App {
         let g = f.clone();
         std::thread::spawn(move || crate::sync::run(f));
         std::thread::spawn(move || crate::git::run(g));
+    }
+
+    /// Gives a folder a new key (a fresh one, or the one just joined with) and starts it again with
+    /// its index and history as they are. Laptops still on the old key are shut out.
+    pub fn rekey(&self, id: &str, key: Option<String>) -> bool {
+        let mut c = self.cfg();
+        let Some(fc) = c.folders.iter_mut().find(|f| f.id == id) else { return false };
+        fc.key = key.unwrap_or_else(|| hex(&random(32)));
+        let fc = fc.clone();
+        self.save(&c);
+        drop(c);
+        {
+            let mut v = self.folders.write().unwrap();
+            v.iter().filter(|f| f.id == id).for_each(|f| {
+                f.gone.store(true, Relaxed);
+                f.save(&mut f.idx.lock().unwrap());
+            });
+            v.retain(|f| f.id != id);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1200)); // the old threads finish their look
+        self.open_folder(&fc);
+        true
     }
 
     pub fn close_folder(&self, id: &str) {

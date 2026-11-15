@@ -31,6 +31,7 @@ pub fn handle(req: &Req) -> Resp {
         ("GET", "/api/state") => return Resp::Json(200, state()),
         ("GET", "/api/setup") => return Resp::Json(200, crate::setup::state()),
         ("POST", "/api/setup/fix") => return done(crate::setup::fix(&s("what"))),
+        ("POST", "/api/setup/autostart") => return done(crate::setup::set_autostart_now(req.body["on"] == true).map(|_| "Saved".into())),
         ("POST", "/api/setup/cancel") => {
             crate::setup::cancel();
             return ok();
@@ -90,6 +91,20 @@ pub fn handle(req: &Req) -> Resp {
         "/api/open" => drop(open::that_detached(&f.root)),
         "/api/invite" => return Resp::Json(200, pair::invite(&f.id)),
         "/api/history" => return Resp::Json(200, history(&f, req.q("path"))),
+        "/api/tree" => return Resp::Json(200, tree(&f, req.q("seq"))),
+        "/api/file" => return Resp::Json(200, file(&f, req.q("path"))),
+        "/api/raw" => {
+            let (path, full) = (req.q("path"), folder_path(&f.root, req.q("path")));
+            let known = safe_path(path) && f.idx.lock().unwrap().entries.get(path).is_some_and(|e| !e.deleted && e.is_file());
+            return match image_type(path).filter(|_| known && full.is_file()) {
+                Some(t) => Resp::Raw(full, t),
+                None => Resp::err(404, "not a picture in this folder"),
+            };
+        }
+        "/api/folders/rekey" => {
+            app().rekey(&f.id, None);
+            return ok();
+        }
         "/api/restore" => return done(restore(&f, &s("path"), &s("hash"))),
         "/api/git" => return Resp::Json(200, git::status(&f)),
         "/api/git/log" => return Resp::Json(200, git::log(&f)),
@@ -150,7 +165,8 @@ fn folder_json(f: &Folder) -> Value {
     json!({
         "id": f.id, "name": f.name(), "path": f.root.display().to_string(), "invite": invite, "files": files, "bytes": bytes,
         "pending": st.pending, "current": st.current, "error": st.error, "synced": synced, "peers": peers.iter().map(|p| &p.name).collect::<Vec<_>>(),
-        "git": {"repo": g.repo, "branch": g.branch}, "activity": activity, "working": working,
+        "git": {"repo": g.repo, "branch": g.branch}, "activity": activity, "working": working, "skipped": st.skipped, "unportable": st.unportable,
+        "plain": peers.iter().filter(|p| st.plain.contains(&p.id)).map(|p| &p.name).collect::<Vec<_>>(),
     })
 }
 
@@ -173,12 +189,14 @@ fn working(f: &Folder, me: &str) -> Vec<Value> {
             on.extend(paths.iter().map(|p| (p.clone(), id.clone(), "open", *at)));
         }
     }
+    // Their clock stamps their saves; how far it is from this one is known from talking to them.
+    let clock = f.st.lock().unwrap().clock.clone();
+    let here = |e: &crate::store::Entry| (e.at as i64 - clock.get(&e.by).copied().unwrap_or(0)).max(0) as u64;
     let ix = f.idx.lock().unwrap();
-    // Their clock stamps their saves, so one a little ahead still counts as just now.
-    let recent = ix.entries.iter().filter(|(_, e)| !e.deleted && e.is_file() && e.at > 0 && now.saturating_sub(e.at) < 120_000 && e.at < now + 600_000);
-    for (p, e) in recent {
-        if !on.iter().any(|(q, id, ..)| q == p && *id == e.by) {
-            on.push((p.clone(), e.by.clone(), "saved", e.at.min(now)));
+    for (p, e) in ix.entries.iter().filter(|(_, e)| !e.deleted && e.is_file() && e.at > 0) {
+        let at = here(e).min(now);
+        if now - at < 120_000 && !on.iter().any(|(q, id, ..)| q == p && *id == e.by) {
+            on.push((p.clone(), e.by.clone(), "saved", at));
         }
     }
     drop(ix);
@@ -189,6 +207,63 @@ fn working(f: &Folder, me: &str) -> Vec<Value> {
             json!({"path": p, "who": a.name_of(id), "mine": id == me, "how": how, "at": at, "clash": others > 0})
         })
         .collect()
+}
+
+fn image_type(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        _ => return None,
+    })
+}
+
+/// Everything in the folder for the window's file browser: each file and folder with who last
+/// changed it and when. Nothing is sent again while the index has not moved.
+fn tree(f: &Folder, seen: &str) -> Value {
+    let a = app();
+    let clock = f.st.lock().unwrap().clock.clone();
+    let ix = f.idx.lock().unwrap();
+    if seen.parse() == Ok(ix.seq) {
+        return json!({"seq": ix.seq, "same": true});
+    }
+    let entries: Vec<Value> = ix
+        .entries
+        .iter()
+        .filter(|(_, e)| !e.deleted)
+        .map(|(p, e)| {
+            let at = if e.at > 0 { (e.at as i64 - clock.get(&e.by).copied().unwrap_or(0)).max(0) } else { e.mtime };
+            json!({"p": p, "d": e.hash == "dir", "l": e.hash.strip_prefix("link:"), "s": e.size, "by": a.name_of(&e.by), "at": at})
+        })
+        .collect();
+    json!({"seq": ix.seq, "entries": entries})
+}
+
+/// A file's text for the window (up to 1 MB of it), or what it is when it is not text.
+fn file(f: &Folder, path: &str) -> Value {
+    let full = folder_path(&f.root, path);
+    let known = safe_path(path) && f.idx.lock().unwrap().entries.get(path).is_some_and(|e| !e.deleted && e.is_file());
+    let Some(md) = std::fs::metadata(&full).ok().filter(|m| known && m.is_file()) else { return json!({"error": "That file is not here now"}) };
+    if image_type(path).is_some() {
+        return json!({"size": md.len(), "image": true});
+    }
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let _ = std::fs::File::open(&full).map(|file| file.take(1 << 20).read_to_end(&mut buf));
+    match String::from_utf8(buf) {
+        Ok(text) if !text.contains('\0') => json!({"size": md.len(), "text": text, "cut": md.len() > 1 << 20}),
+        // Cut in the middle of a letter: still text.
+        Err(e) if md.len() > 1 << 20 && e.utf8_error().valid_up_to() > (1 << 20) - 8 => {
+            let n = e.utf8_error().valid_up_to();
+            json!({"size": md.len(), "text": String::from_utf8_lossy(&e.as_bytes()[..n]), "cut": true})
+        }
+        _ => json!({"size": md.len(), "binary": true}),
+    }
 }
 
 /// A folder's history, newest first: all of it, or one file's (and what was at a path under it).
@@ -272,11 +347,11 @@ fn peer(req: &Req, rest: &str) -> Resp {
     }
     let git = git::for_peers(&f); // before the index is held, as it takes it too
     let ix = f.idx.lock().unwrap();
-    match what {
+    let resp = match what {
         "changes" => {
             let entries = ix.changes_since(req.q("since").parse().unwrap_or(0));
             let open = f.st.lock().unwrap().open.clone();
-            Resp::Json(200, json!({"seq": ix.seq, "entries": entries, "git": git, "open": open}))
+            Resp::Json(200, json!({"seq": ix.seq, "entries": entries, "git": git, "open": open, "now": now_ms()}))
         }
         "file" => {
             let (path, full) = (req.q("path"), folder_path(&f.root, req.q("path")));
@@ -289,6 +364,11 @@ fn peer(req: &Req, rest: &str) -> Resp {
             }
         }
         _ => Resp::err(404, "not found"),
+    };
+    // Encrypted for a laptop that asks for it (every one from 0.8 on does).
+    match req.header("X-FS-Enc") {
+        "1" => Resp::Sealed(f.enc_key(), Box::new(resp)),
+        _ => resp,
     }
 }
 

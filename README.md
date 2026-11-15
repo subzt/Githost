@@ -58,11 +58,11 @@ between, and a GitHub repository behind each one that anyone commits to with one
    a collaborator on the repository to push.
 
 Closing the window keeps the folders syncing. Opening the app again brings the window back;
-**Settings → Quit** stops it. Syncing works without Git; only the repository part needs it.
+**Settings → Quit** stops it, and **Settings** can start it with the laptop. Syncing works without Git; only the repository part needs it.
 
 On Linux, choosing folders uses `kdialog` on KDE and `zenity` elsewhere; with neither, the app says
-to install one. To start Githost with your desktop, put a `githost.desktop` with
-`Exec=/path/to/githost` in `~/.config/autostart/`.
+to install one. Starting with the laptop is a switch in **Settings** (it writes a `githost.desktop` with
+`Exec=/path/to/githost --no-window` in `~/.config/autostart/`).
 
 ### If laptops cannot find each other
 
@@ -85,6 +85,19 @@ GitHub's **Code → Download ZIP** and the release's **Source code** downloads c
 so they do not include an executable. Download the executable from the release's **Assets**, or
 build and start it from the source folder with `cargo run --release` (requires
 [Rust](https://www.rust-lang.org/tools/install)). If the app has stopped, run the executable again.
+
+## The window
+
+Each shared folder opens like a repository's page:
+
+- **Files**: the folder as a table, folders first, each file with who last saved it and when, an
+  `M` or `A` where it differs from the last commit, and a green dot where someone else is on it
+  right now. Click through folders, open a file to read it with line numbers (pictures show as
+  pictures, Markdown as a page), and the folder's README is shown under the table.
+- **Changes**: what is not committed yet, with lines added and removed, and Commit and push.
+- **Activity**: commits (with their files and diffs) and what each laptop changed between them,
+  and who has contributed what.
+- **History**: every save and deletion, for the folder or one file.
 
 ## Two people on one file
 
@@ -141,7 +154,27 @@ edited on one laptop and deleted on another is kept.
   which changes no file, since their files are already the same. A laptop with commits the others
   do not have is never moved.
 
+## Safety
+
+- What laptops send each other is encrypted (ChaCha20-Poly1305) with a key made from the folder's
+  key, and every request is signed with it. File names in requests are not hidden. A laptop still
+  on a version before 0.8 is answered in the clear, and the window says so until it is updated.
+- **Reset access** (the folder's ⋯ menu) gives the folder a new key: every other laptop is shut out
+  at once and joins again with a new code. Use it when a laptop should no longer have the folder.
+- Git on every laptop is set, for these folders only, not to change line endings and not to compare
+  the "may be run" mark, so Windows and Linux laptops see the same files as unchanged. That mark
+  itself travels between Linux laptops.
+- A file whose name Windows cannot have (`< > : " | ? *`, a name ending in a dot, or one differing
+  from another only in capitals) stays off the Windows laptops, and both sides say which files.
+
 ## Limits
+
+- Two people's edits to one file are never merged; see above for how neither is lost.
+- **Working now** knows a file is open only for programs that keep a lock file (Word, Excel,
+  LibreOffice, Vim, Emacs); for others it knows when the file is saved.
+- The whole folder is looked through every second and a changed file is sent whole, which suits
+  projects of thousands of files, not hundreds of thousands or very large files.
+- The Windows download is not signed, so Windows asks before running it the first time.
 
 - Same network only (or one reachable by address).
 - Built and tested on Windows and Linux. The code builds for macOS (the window uses Chrome there
@@ -152,6 +185,9 @@ edited on one laptop and deleted on another is kept.
 ```bash
 cargo build --release
 ```
+
+`python3 tests/two_laptops.py target/release/githost` runs two copies on one machine through
+joining, saving one file at once, restoring and resetting access; CI runs it on Linux and Windows.
 
 The app is `target/release/githost.exe` (`target/release/githost` on Linux). For trying two on one laptop:
 `--data DIR --port N --disc N --disc-send N,M --no-window`.

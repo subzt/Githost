@@ -159,6 +159,11 @@ pub fn join(code: &str, path: &str) -> Result<String, String> {
         let sid = r["sid"].as_str().unwrap_or("");
         let Some(v) = ask(&p, format!("/p/pair/finish?sid={}&confirm={}", sid, hmac(&key, "A"))) else { continue };
         let (Some(id), Some(wrapped)) = (v["id"].as_str(), v["key"].as_str().and_then(unhex)) else { continue };
+        // Already here (its access was reset on the other laptop): the new key, the same folder.
+        if app().folder(id).is_some() {
+            app().rekey(id, Some(hex(&wrap(&wrapped, &key))));
+            return Ok(format!("Joined {}'s folder again", p.name));
+        }
         let fc = FolderCfg { id: id.to_string(), key: hex(&wrap(&wrapped, &key)), path: path.to_string(), ..Default::default() };
         return crate::api::add_folder(fc).map(|_| format!("Joined {}'s folder", p.name));
     }

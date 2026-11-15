@@ -12,8 +12,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::ChaCha20Poly1305;
+
 use crate::store::app;
-use crate::{log, url_decode, PORT};
+use crate::{log, random, url_decode, PORT};
 
 pub const APP_TAG: &str = "foldersync/3";
 
@@ -41,6 +44,69 @@ pub enum Resp {
     Json(u16, Value),
     Page(&'static str),
     File(PathBuf),
+    /// Any of the above for another laptop, encrypted with the folder's key.
+    Sealed([u8; 32], Box<Resp>),
+    /// A file for the window itself, with the type the browser should take it as.
+    Raw(PathBuf, &'static str),
+}
+
+/// Replies between laptops are encrypted in frames of up to this much: 4 bytes of length, then
+/// the frame under ChaCha20-Poly1305 with the folder's key. A frame's nonce is 4 random bytes
+/// (sent in the X-FS-Enc header) and the frame's number, so no nonce is used twice.
+const FRAME: usize = 256 * 1024;
+
+fn cipher(key: &[u8; 32]) -> ChaCha20Poly1305 {
+    ChaCha20Poly1305::new(key.into())
+}
+
+fn nonce(prefix: &[u8], n: u64) -> [u8; 12] {
+    let mut x = [0u8; 12];
+    x[..4].copy_from_slice(&prefix[..4]);
+    x[4..].copy_from_slice(&n.to_be_bytes());
+    x
+}
+
+fn seal(c: &ChaCha20Poly1305, prefix: &[u8], n: u64, plain: &[u8], w: &mut impl Write) -> io::Result<()> {
+    let sealed = c.encrypt(&nonce(prefix, n).into(), plain).map_err(|_| io::Error::other("cannot encrypt"))?;
+    w.write_all(&(plain.len() as u32).to_be_bytes())?;
+    w.write_all(&sealed)
+}
+
+/// Reads a sealed reply as it was before sealing.
+struct Unseal<R: Read> {
+    inner: R,
+    c: ChaCha20Poly1305,
+    prefix: Vec<u8>,
+    n: u64,
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl<R: Read> Read for Unseal<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.at == self.buf.len() {
+            let mut len = [0u8; 4];
+            match self.inner.read(&mut len[..1])? {
+                0 => return Ok(0),
+                _ => self.inner.read_exact(&mut len[1..])?,
+            }
+            let len = u32::from_be_bytes(len) as usize;
+            if len > FRAME {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too long"));
+            }
+            let mut sealed = vec![0u8; len + 16];
+            self.inner.read_exact(&mut sealed)?;
+            self.buf = self.c.decrypt(&nonce(&self.prefix, self.n).into(), &sealed[..]).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not sealed with this folder's key"))?;
+            (self.n, self.at) = (self.n + 1, 0);
+            if len == 0 {
+                return Ok(0);
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.at);
+        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
 }
 
 impl Resp {
@@ -83,22 +149,58 @@ fn handle(s: TcpStream, handler: fn(&Req) -> Resp) -> io::Result<()> {
     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let req = Req { method, path: url_decode(path), query, headers, body, remote, target: target.clone() };
     let mut w = BufWriter::with_capacity(256 * 1024, &s);
-    let mut send = |code: u16, ctype: &str, len: u64| {
-        let head = format!("HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", code, ctype, len);
-        w.write_all(head.as_bytes())
+    let head = |code: u16, ctype: &str, len: u64, extra: &str| {
+        format!("HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n", code, ctype, len, extra)
     };
     match handler(&req) {
-        Resp::Page(p) => send(200, "text/html; charset=utf-8", p.len() as u64).and_then(|_| w.write_all(p.as_bytes()))?,
-        Resp::File(p) => {
+        Resp::Page(p) => w.write_all(head(200, "text/html; charset=utf-8", p.len() as u64, "").as_bytes()).and_then(|_| w.write_all(p.as_bytes()))?,
+        Resp::File(p) | Resp::Raw(p, "") => {
             let mut f = File::open(&p)?;
             let len = f.metadata()?.len();
-            send(200, "application/octet-stream", len)?;
+            w.write_all(head(200, "application/octet-stream", len, "").as_bytes())?;
+            io::copy(&mut (&mut f).take(len), &mut w)?;
+        }
+        Resp::Raw(p, ctype) => {
+            let mut f = File::open(&p)?;
+            let len = f.metadata()?.len();
+            w.write_all(head(200, ctype, len, "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\n").as_bytes())?;
             io::copy(&mut (&mut f).take(len), &mut w)?;
         }
         Resp::Json(code, v) => {
             let b = serde_json::to_vec(&v).unwrap();
-            send(code, "application/json; charset=utf-8", b.len() as u64)?;
+            w.write_all(head(code, "application/json; charset=utf-8", b.len() as u64, "").as_bytes())?;
             w.write_all(&b)?;
+        }
+        Resp::Sealed(key, inner) => {
+            let (c, prefix) = (cipher(&key), random(4));
+            let extra = format!("X-FS-Enc: {}\r\n", crate::hex(&prefix));
+            let sealed_len = |len: u64| len + (len.div_ceil(FRAME as u64).max(1)) * 20;
+            match *inner {
+                Resp::File(p) => {
+                    let mut f = File::open(&p)?;
+                    let len = f.metadata()?.len();
+                    w.write_all(head(200, "application/octet-stream", sealed_len(len), &extra).as_bytes())?;
+                    let (mut buf, mut left, mut n) = (vec![0u8; FRAME], len, 0);
+                    loop {
+                        let want = left.min(FRAME as u64) as usize;
+                        f.read_exact(&mut buf[..want])?;
+                        seal(&c, &prefix, n, &buf[..want], &mut w)?;
+                        (left, n) = (left - want as u64, n + 1);
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                }
+                Resp::Json(code, v) => {
+                    let b = serde_json::to_vec(&v).unwrap();
+                    w.write_all(head(code, "application/octet-stream", sealed_len(b.len() as u64), &extra).as_bytes())?;
+                    let chunks: Vec<&[u8]> = if b.is_empty() { vec![&b[..]] } else { b.chunks(FRAME).collect() };
+                    for (n, chunk) in chunks.into_iter().enumerate() {
+                        seal(&c, &prefix, n as u64, chunk, &mut w)?;
+                    }
+                }
+                _ => w.write_all(head(500, "text/plain", 0, "").as_bytes())?,
+            }
         }
     }
     w.flush()
@@ -107,7 +209,10 @@ fn handle(s: TcpStream, handler: fn(&Req) -> Resp) -> io::Result<()> {
 pub struct Reply {
     pub status: u16,
     pub len: Option<u64>,
-    pub body: BufReader<TcpStream>,
+    pub body: Box<dyn Read>,
+    /// The reply came encrypted with the folder's key.
+    pub sealed: bool,
+    prefix: Option<Vec<u8>>,
 }
 
 impl Reply {
@@ -115,6 +220,21 @@ impl Reply {
         let mut v = Vec::new();
         self.body.take(self.len.unwrap_or(u64::MAX)).read_to_end(&mut v)?;
         serde_json::from_slice(&v).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+/// A request to another laptop. With a folder's key, the reply is asked for encrypted (laptops on
+/// a version before 0.8 answer in the clear, and `sealed` says which it was).
+pub fn request_sealed(method: &str, addr: SocketAddr, target: &str, headers: &[(&str, String)], timeout: Duration, key: &[u8; 32]) -> io::Result<Reply> {
+    let mut h = headers.to_vec();
+    h.push(("X-FS-Enc", "1".into()));
+    let r = request(method, addr, target, &h, timeout)?;
+    match r.prefix.clone() {
+        Some(prefix) => {
+            let inner = r.body.take(r.len.unwrap_or(u64::MAX));
+            Ok(Reply { status: r.status, len: None, sealed: true, prefix: None, body: Box::new(Unseal { inner, c: cipher(key), prefix, n: 0, buf: Vec::new(), at: 0 }) })
+        }
+        None => Ok(r),
     }
 }
 
@@ -126,7 +246,8 @@ pub fn request(method: &str, addr: SocketAddr, target: &str, headers: &[(&str, S
     let mut body = BufReader::with_capacity(256 * 1024, s);
     let (first, h) = read_head(&mut body)?;
     let status = first.split_whitespace().nth(1).and_then(|x| x.parse().ok()).ok_or(io::ErrorKind::InvalidData)?;
-    Ok(Reply { status, len: h.get("content-length").and_then(|v| v.parse().ok()), body })
+    let prefix = h.get("x-fs-enc").and_then(|p| crate::unhex(p)).filter(|p| p.len() == 4);
+    Ok(Reply { status, len: h.get("content-length").and_then(|v| v.parse().ok()), body: Box::new(body), sealed: false, prefix })
 }
 
 #[derive(Clone)]

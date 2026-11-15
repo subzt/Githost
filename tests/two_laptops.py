@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Two Githost copies on one machine share a folder, as two laptops would.
+
+    python3 tests/two_laptops.py target/release/githost [rounds]
+
+Checks that joining with a code works, that the traffic between them is encrypted, that both
+saving the same file at the same moment loses nothing, that a version saved over or deleted by the
+other can be brought back, that an open file (its lock file) shows as being worked on, that a
+save-by-rename sends no deletion, and that the history survives a restart. Exits 1 on any failure.
+"""
+import json, os, random, shutil, subprocess, sys, tempfile, threading, time, urllib.request
+
+BIN = os.path.abspath(sys.argv[1])
+ROUNDS = int(sys.argv[2]) if len(sys.argv) > 2 else 8
+PA, PB = 47950, 47960
+TMP = tempfile.mkdtemp(prefix="githost-test-")
+A, B = os.path.join(TMP, "a", "share"), os.path.join(TMP, "b", "share")
+procs, failures = {}, []
+
+
+def start(name, port):
+    log = open(os.path.join(TMP, name + ".log"), "ab")
+    args = [BIN, "--data", os.path.join(TMP, name, "cfg"), "--port", str(port), "--disc", str(port + 1), "--disc-send", f"{PA + 1},{PB + 1}", "--no-window"]
+    procs[name] = subprocess.Popen(args, stdout=log, stderr=log)
+
+
+def stop(name):
+    p = procs.pop(name, None)
+    if p:
+        p.terminate()
+        p.wait(timeout=10)
+
+
+def post(port, path, body):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(), headers={"X-FS": "1"})
+    return json.load(urllib.request.urlopen(r, timeout=60))
+
+
+def get(port, path):
+    return json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=30))
+
+
+def tree(d):
+    out = {}
+    for root, dirs, files in os.walk(d):
+        dirs[:] = [x for x in dirs if x not in (".git", ".githost-tmp")]
+        for n in files:
+            try:
+                with open(os.path.join(root, n), "rb") as f:
+                    out[os.path.relpath(os.path.join(root, n), d).replace(os.sep, "/")] = f.read()
+            except OSError:
+                pass
+    return out
+
+
+def settle(secs=45):
+    """Both folders the same, and staying so for three seconds."""
+    last, since = None, 0
+    for _ in range(secs * 4):
+        ta, tb = tree(A), tree(B)
+        if ta == tb:
+            if last == ta and time.time() - since > 3:
+                return ta
+            if last != ta:
+                last, since = ta, time.time()
+        else:
+            last = None
+        time.sleep(0.25)
+    return None
+
+
+def write(path, text):
+    with open(path, "w", newline="") as f:
+        f.write(text)
+
+
+def save(path, text, style):
+    if style == "inplace":
+        write(path, text)
+    else:  # how most editors save: a temporary file, moved over the old one
+        write(path + ".~save", text)
+        os.replace(path + ".~save", path)
+
+
+def check(what, ok, detail=""):
+    print(("ok    " if ok else "FAIL  ") + what + (f"  [{detail}]" if detail and not ok else ""), flush=True)
+    if not ok:
+        failures.append(what)
+
+
+try:
+    os.makedirs(A), os.makedirs(B)
+    start("a", PA), start("b", PB)
+    time.sleep(2.5)
+    post(PA, "/api/device", {"name": "Alpha"}), post(PB, "/api/device", {"name": "Beta"})
+    post(PA, "/api/peers/add", {"addr": f"127.0.0.1:{PB}"}), post(PB, "/api/peers/add", {"addr": f"127.0.0.1:{PA}"})
+    fid = post(PA, "/api/folders/new", {"path": A})["message"]
+    code = post(PA, "/api/invite", {"f": fid})["code"]
+    time.sleep(4)
+    check("join with the 4-digit code", post(PB, "/api/folders/join", {"code": str(code), "path": B}).get("ok"))
+    write(os.path.join(A, "doc.txt"), "start\n")
+    os.makedirs(os.path.join(A, "sub"))
+    write(os.path.join(A, "sub", "deep.txt"), "x\n")
+    check("first files reach the other laptop", settle() is not None)
+    fa = get(PA, "/api/state")["folders"][0]
+    check("traffic between them is encrypted", fa["peers"] == ["Beta"] and fa["plain"] == [], str(fa.get("plain")))
+
+    lost = []
+    for r in range(ROUNDS):
+        ca, cb = f"round {r} from ALPHA {random.random()}\n", f"round {r} from BETA {random.random()}\n"
+        style, gap = ("inplace", "rename")[r % 2], (0, 0, 0.2, 0.6)[r % 4]
+        ta = threading.Thread(target=save, args=(os.path.join(A, "doc.txt"), ca, style))
+        tb = threading.Thread(target=lambda: (time.sleep(gap), save(os.path.join(B, "doc.txt"), cb, style)))
+        ta.start(), tb.start(), ta.join(), tb.join()
+        t = settle()
+        if t is None:
+            failures.append(f"round {r} did not converge")
+            t = {**tree(A), **tree(B)}
+        lost += [(r, w) for w, c in (("Alpha", ca), ("Beta", cb)) if c.encode() not in set(t.values())]
+    check(f"{ROUNDS} rounds of both saving one file at once: same on both, nothing lost", not lost and not any("converge" in f for f in failures), str(lost))
+
+    # A save from a program still showing old text: no clash for the sync, but Alpha's work is replaced.
+    write(os.path.join(A, "notes.txt"), "ALPHA's careful work\n")
+    settle()
+    time.sleep(1.5)
+    write(os.path.join(B, "notes.txt"), "BETA's stale save\n")
+    settle()
+    ev = get(PA, f"/api/history?f={fid}&path=notes.txt")["events"]
+    kept = [e for e in ev if e["kept"] and e["over_mine"]]
+    check("a version saved over by the other is kept", bool(kept), str(ev))
+    if kept:
+        post(PA, "/api/restore", {"f": fid, "path": "notes.txt", "hash": kept[0]["kept"]})
+        t = settle()
+        check("bringing it back restores it on both", bool(t) and t.get("notes.txt") == b"ALPHA's careful work\n")
+    os.remove(os.path.join(B, "notes.txt"))
+    settle()
+    ev = get(PA, f"/api/history?f={fid}&path=notes.txt")["events"]
+    check("a file deleted by the other is kept", ev[0]["kind"] == "deleted" and bool(ev[0]["kept"]), str(ev[:1]))
+
+    write(os.path.join(B, ".~lock.doc.txt#"), "x")
+    with open(os.path.join(A, "doc.txt"), "a") as f:
+        f.write("more\n")
+    time.sleep(5)
+    w = [(x["who"], x["path"], x["how"], x["clash"]) for x in get(PA, "/api/state")["folders"][0]["working"] if x["path"] == "doc.txt"]
+    check("a file open on one laptop and saved on the other shows as a clash", ("Beta", "doc.txt", "open", True) in w and ("Alpha", "doc.txt", "saved", True) in w, str(w))
+    check("lock files stay on their own laptop", not os.path.exists(os.path.join(A, ".~lock.doc.txt#")))
+    os.remove(os.path.join(B, ".~lock.doc.txt#"))
+    dels = [e for e in get(PA, f"/api/history?f={fid}&path=doc.txt")["events"] if e["kind"] == "deleted"]
+    check("saving by rename sends no deletion", not dels, str(dels))
+
+    tr = get(PA, f"/api/tree?f={fid}&seq=")
+    check("the file browser lists the folder", any(e["p"] == "sub/deep.txt" for e in tr["entries"]) and get(PA, f"/api/tree?f={fid}&seq={tr['seq']}").get("same"))
+    check("a file's text can be read in the window", get(PA, f"/api/file?f={fid}&path=sub/deep.txt").get("text") == "x\n")
+    check("nothing outside the folder can be read", "error" in get(PA, f"/api/file?f={fid}&path=../a.log"))
+
+    n = get(PA, f"/api/history?f={fid}&path=")["total"]
+    stop("a")
+    time.sleep(1)
+    start("a", PA)
+    time.sleep(3)
+    check("the history survives a restart", get(PA, f"/api/history?f={fid}&path=")["total"] == n and n > 0)
+
+    # Access reset on Alpha shuts Beta out until it joins again.
+    post(PA, "/api/folders/rekey", {"f": fid})
+    time.sleep(4)
+    write(os.path.join(A, "after.txt"), "only for laptops let back in\n")
+    time.sleep(6)
+    check("after access is reset the other laptop gets nothing", not os.path.exists(os.path.join(B, "after.txt")))
+    code = post(PA, "/api/invite", {"f": fid})["code"]
+    time.sleep(4)
+    check("joining again with a new code", "again" in post(PB, "/api/folders/join", {"code": str(code), "path": B}).get("message", ""))
+    t = settle()
+    check("and it is in sync again", bool(t) and "after.txt" in t)
+except Exception as e:  # noqa: BLE001
+    failures.append(f"stopped early: {e!r}")
+    print("FAIL  stopped early:", repr(e))
+finally:
+    for name in list(procs):
+        stop(name)
+    if failures:
+        for name in ("a", "b"):
+            try:
+                print(f"--- {name}.log\n" + open(os.path.join(TMP, name + ".log"), errors="replace").read()[-3000:])
+            except OSError:
+                pass
+    shutil.rmtree(TMP, ignore_errors=True)
+
+print(f"\n{'FAILED: ' + '; '.join(failures) if failures else 'All passed'}")
+sys.exit(1 if failures else 0)
