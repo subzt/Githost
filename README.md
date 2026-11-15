@@ -86,6 +86,24 @@ so they do not include an executable. Download the executable from the release's
 build and start it from the source folder with `cargo run --release` (requires
 [Rust](https://www.rust-lang.org/tools/install)). If the app has stopped, run the executable again.
 
+## Two people on one file
+
+Githost cannot merge two people's edits to one file, so it makes sure neither is ever lost and
+shows a clash before it happens:
+
+- **Working now** lists who is on which file: a file open in Word, Excel, LibreOffice, Vim or Emacs
+  (found by the lock file those keep beside it), and any file saved in the last two minutes. A file
+  two people are on turns red, and you are told once.
+- **Saved at the same moment**: the later save stays under the file's name, and the other is kept
+  beside it as `name (Laptop's copy).ext`, on every laptop.
+- **Saved over** (your program still showed the old text when you saved): the version that was
+  replaced is put aside on each laptop that had it, for 30 days (up to 1 GB). The timeline says
+  "saved over your version" with **Bring yours back**, which can itself be undone the same way. The
+  same goes for a file someone else deleted.
+- **History** (under the folder's name, or by clicking a changed file): every save and deletion
+  with who and when, for the whole folder or one file, kept across restarts (the newest 5,000).
+  It is this laptop's own record: what happened while it was off shows as one change when it is back.
+
 ## What travels
 
 Everything in the folder, empty folders and symbolic links included, except what its `.gitignore`

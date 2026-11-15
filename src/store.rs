@@ -64,6 +64,10 @@ pub struct Entry {
     pub vv: Vv,
     pub seq: u64,
     pub by: String,
+    /// When `by` made this version (their clock), for showing who is working on what. 0 from laptops
+    /// on a version before 0.8.
+    #[serde(default)]
+    pub at: u64,
 }
 
 impl Entry {
@@ -127,7 +131,7 @@ impl Index {
         self.seq += 1;
         let e = self.entries.entry(path.to_string()).or_default();
         *e.vv.entry(me.to_string()).or_insert(0) += 1;
-        (e.size, e.mtime, e.hash, e.deleted, e.seq, e.by) = (size, mtime, hash, deleted, self.seq, me.to_string());
+        (e.size, e.mtime, e.hash, e.deleted, e.seq, e.by, e.at) = (size, mtime, hash, deleted, self.seq, me.to_string(), now_ms());
         self.dirty = true;
     }
 
@@ -161,12 +165,28 @@ impl Index {
     }
 }
 
+/// One line of a folder's history: who did what to which file and when. Kept on disk, one JSON
+/// object per line, so it is still there after a restart.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
 pub struct Activity {
     pub at: u64,
-    pub kind: &'static str,
+    pub kind: String,
     pub path: String,
     pub who: String,
+    /// The version this one replaced or deleted, when it was put aside here: it can be brought back.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub kept: String,
+    /// Whose version that was.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub over: String,
 }
+
+/// How much history is held in memory and read back at start.
+const HISTORY: usize = 5000;
+/// Versions put aside are kept this long, and up to this much.
+const KEEP_MS: u64 = 30 * 24 * 3600 * 1000;
+const KEEP_BYTES: u64 = 1 << 30;
 
 #[derive(Default)]
 pub struct Status {
@@ -177,6 +197,13 @@ pub struct Status {
     /// When each laptop was last caught up with.
     pub synced_with: HashMap<String, u64>,
     pub empty_scans: u32,
+    /// Files open in a program here right now (found by the lock file the program keeps beside it).
+    pub open: Vec<String>,
+    /// Files not found at the last look: a deletion counts once it is still so at the next one, as
+    /// many programs save by moving the old file away and the new one in.
+    pub missing: std::collections::HashSet<String>,
+    /// The files each other laptop has open, and when it said so.
+    pub others_open: HashMap<String, (Vec<String>, u64)>,
 }
 
 pub struct Folder {
@@ -192,13 +219,62 @@ pub struct Folder {
     pub git_busy: AtomicBool,
     pub gone: AtomicBool,
     ix_file: PathBuf,
+    hist_file: PathBuf,
+    /// Where versions replaced or deleted by another laptop are put aside, named by their hash.
+    pub kept_dir: PathBuf,
 }
 
 impl Folder {
-    pub fn note(&self, kind: &'static str, path: &str, who: &str) {
+    pub fn note(&self, kind: &str, path: &str, who: &str) {
+        self.note_kept(kind, path, who, "", "");
+    }
+
+    /// As note, for a change that replaced a version put aside under `kept` (made by `over`).
+    pub fn note_kept(&self, kind: &str, path: &str, who: &str, kept: &str, over: &str) {
+        let ev = Activity { at: now_ms(), kind: kind.into(), path: path.into(), who: who.into(), kept: kept.into(), over: over.into() };
         let mut a = self.act.lock().unwrap();
-        a.push_front(Activity { at: now_ms(), kind, path: path.to_string(), who: who.to_string() });
-        a.truncate(200);
+        if let Ok(mut out) = fs::OpenOptions::new().create(true).append(true).open(&self.hist_file) {
+            use std::io::Write;
+            let _ = writeln!(out, "{}", serde_json::to_string(&ev).unwrap());
+        }
+        a.push_front(ev);
+        a.truncate(HISTORY);
+    }
+
+    /// Puts a file aside (out of the folder) under its hash instead of losing it. True when it is there.
+    pub fn keep(&self, full: &Path, hash: &str) -> bool {
+        if hash.is_empty() || fs::create_dir_all(&self.kept_dir).is_err() {
+            return false;
+        }
+        let to = self.kept_dir.join(hash);
+        // Another disk than the folder's: copy, then remove.
+        fs::rename(full, &to).is_ok() || (fs::copy(full, &to).is_ok() && fs::remove_file(full).is_ok())
+    }
+
+    /// Marks a version put aside as put aside now: how long it is kept counts from here.
+    pub fn stamp_kept(&self, hash: &str) {
+        if let Ok(f) = fs::File::options().write(true).open(self.kept_dir.join(hash)) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
+
+    pub fn kept(&self, hash: &str) -> Option<PathBuf> {
+        let ok = !hash.is_empty() && hash.bytes().all(|c| c.is_ascii_hexdigit());
+        Some(self.kept_dir.join(hash)).filter(|p| ok && p.is_file())
+    }
+
+    /// Drops versions put aside long ago, and the oldest ones past the space they may take.
+    pub fn prune_kept(&self) {
+        let Ok(rd) = fs::read_dir(&self.kept_dir) else { return };
+        let mut all: Vec<(u64, u64, PathBuf)> = rd.flatten().filter_map(|e| e.metadata().ok().map(|m| (crate::mtime(&m).max(0) as u64, m.len(), e.path()))).collect();
+        all.sort_by(|a, b| b.0.cmp(&a.0));
+        let (now, mut total) = (now_ms(), 0);
+        for (at, len, p) in all {
+            total += len;
+            if now.saturating_sub(at) > KEEP_MS || total > KEEP_BYTES {
+                let _ = fs::remove_file(p);
+            }
+        }
     }
 
     pub fn name(&self) -> String {
@@ -245,7 +321,12 @@ pub fn init(data: PathBuf, port: u16, disc_port: u16, disc_send: Vec<u16>) {
         f.key = hex(&sha(&format!("foldersync key {}", f.code)));
     }
     if cfg.device_name.is_empty() {
-        cfg.device_name = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Laptop".into());
+        cfg.device_name = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .or_else(|| fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Laptop".into());
     }
     write_json(&data.join("config.json"), &cfg);
     let _ = APP.set(App { data, port, disc_port, disc_send, cfg: Mutex::new(cfg), folders: Default::default(), peers: Default::default(), pairing: Default::default(), handle: Default::default() });
@@ -288,8 +369,20 @@ impl App {
             git: Default::default(),
             git_busy: Default::default(),
             gone: Default::default(),
+            hist_file: dir.join(format!("{}.history.jsonl", fc.id)),
+            kept_dir: dir.join(format!("{}.kept", fc.id)),
             ix_file,
         });
+        // The newest lines of the history, newest first; a history grown long is cut back to them.
+        if let Ok(text) = fs::read_to_string(&f.hist_file) {
+            let lines: Vec<&str> = text.lines().collect();
+            let from = lines.len().saturating_sub(HISTORY);
+            *f.act.lock().unwrap() = lines[from..].iter().rev().filter_map(|l| serde_json::from_str(l).ok()).collect();
+            if from > HISTORY {
+                let _ = fs::write(&f.hist_file, lines[from..].join("\n") + "\n");
+            }
+        }
+        f.prune_kept();
         let _ = fs::remove_dir_all(f.root.join(crate::sync::SCRATCH));
         self.folders.write().unwrap().push(f.clone());
         let g = f.clone();
@@ -301,7 +394,10 @@ impl App {
         let mut v = self.folders.write().unwrap();
         v.iter().filter(|f| f.id == id).for_each(|f| f.gone.store(true, Relaxed));
         v.retain(|f| f.id != id);
-        let _ = fs::remove_file(self.data.join("folders").join(format!("{}.json", id)));
+        let dir = self.data.join("folders");
+        let _ = fs::remove_file(dir.join(format!("{}.json", id)));
+        let _ = fs::remove_file(dir.join(format!("{}.history.jsonl", id)));
+        let _ = fs::remove_dir_all(dir.join(format!("{}.kept", id)));
     }
 
     /// A laptop's name by its id: this one's, or one seen before.

@@ -19,7 +19,25 @@ use crate::store::{app, order, safe_path, Entry, Folder, Order};
 use crate::{folder_path, hash_copy, hash_file, hex, hmac, log, mtime, now_ms, random, url_encode};
 
 pub const SCRATCH: &str = ".githost-tmp";
-const ALWAYS: &[&str] = &[".git", SCRATCH, ".foldersync-tmp", ".DS_Store", "Thumbs.db", "desktop.ini", "~$*", ".~lock.*#"];
+const ALWAYS: &[&str] = &[".git", SCRATCH, ".foldersync-tmp", ".DS_Store", "Thumbs.db", "desktop.ini", "~$*", ".~lock.*#", ".*.swp", ".*.swo", ".#*"];
+
+/// The file a program's lock file stands for, among the names in the same folder: Word and Excel
+/// keep "~$name" (the first two letters cut from a long name), LibreOffice ".~lock.name#", Vim
+/// ".name.swp" and Emacs ".#name" for as long as they have the file open.
+fn locked<'a>(lock: &str, names: &'a [String]) -> Option<&'a String> {
+    let exact = |n: &str| names.iter().find(|x| x.as_str() == n);
+    if let Some(n) = lock.strip_prefix(".~lock.").and_then(|r| r.strip_suffix('#')) {
+        return exact(n);
+    }
+    if let Some(n) = lock.strip_prefix('.').and_then(|r| r.strip_suffix(".swp").or_else(|| r.strip_suffix(".swo"))) {
+        return exact(n);
+    }
+    if let Some(n) = lock.strip_prefix(".#") {
+        return exact(n);
+    }
+    let rest = lock.strip_prefix("~$")?;
+    names.iter().find(|x| !x.starts_with("~$") && (x.as_str() == rest || (x.ends_with(rest) && x.chars().count() == rest.chars().count() + 2)))
+}
 
 /// One .gitignore line, with the folder its file is in: it holds only below that folder.
 #[derive(Clone, Debug)]
@@ -129,13 +147,16 @@ struct Item {
     hash: Option<String>,
 }
 
-fn walk(root: &Path, rel: &str, rules: &mut Vec<Rule>, items: &mut Vec<Item>, unreadable: &mut Vec<String>) {
+fn walk(root: &Path, rel: &str, rules: &mut Vec<Rule>, items: &mut Vec<Item>, unreadable: &mut Vec<String>, open: &mut Vec<String>) {
     add_rules(root, rel, rules);
     let Ok(rd) = fs::read_dir(folder_path(root, rel)) else { return unreadable.push(rel.to_string()) };
-    for e in rd.flatten() {
+    let all: Vec<_> = rd.flatten().collect();
+    let names: Vec<String> = all.iter().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let in_dir = |name: &str| if rel.is_empty() { name.to_string() } else { format!("{}/{}", rel, name) };
+    open.extend(names.iter().filter_map(|n| locked(n, &names)).map(|n| in_dir(n)));
+    for (e, name) in all.iter().zip(&names) {
         let Ok(md) = fs::symlink_metadata(e.path()) else { continue };
-        let name = e.file_name().to_string_lossy().into_owned();
-        let p = if rel.is_empty() { name } else { format!("{}/{}", rel, name) };
+        let p = in_dir(name);
         let ft = md.file_type();
         if ignored(rules, &p, ft.is_dir()) {
             continue;
@@ -146,7 +167,7 @@ fn walk(root: &Path, rel: &str, rules: &mut Vec<Rule>, items: &mut Vec<Item>, un
             items.push(Item { path: p, size: 0, mtime: 0, hash: Some(format!("link:{}", t)) });
         } else if ft.is_dir() {
             items.push(Item { path: p.clone(), size: 0, mtime: 0, hash: Some("dir".into()) });
-            walk(root, &p, rules, items, unreadable);
+            walk(root, &p, rules, items, unreadable, open);
         } else if ft.is_file() {
             items.push(Item { path: p, size: md.len(), mtime: mtime(&md), hash: None });
         }
@@ -159,9 +180,12 @@ pub fn scan(f: &Folder) {
         f.st.lock().unwrap().error = format!("{} is not there", f.root.display());
         return;
     }
-    let (mut rules, mut items, mut unreadable) = (Vec::new(), Vec::new(), Vec::new());
-    walk(&f.root, "", &mut rules, &mut items, &mut unreadable);
+    let (mut rules, mut items, mut unreadable, mut open) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    walk(&f.root, "", &mut rules, &mut items, &mut unreadable, &mut open);
     *f.rules.lock().unwrap() = rules.clone();
+    open.sort();
+    open.dedup();
+    f.st.lock().unwrap().open = open;
     let me = app().me();
     // What looks changed, noted with the entry as it was; files are hashed outside the lock.
     let todo: Vec<_> = {
@@ -207,8 +231,11 @@ pub fn scan(f: &Folder) {
         .filter(|(p, e)| !e.deleted && !seen.contains(p.as_str()) && !unreadable.iter().any(|u| u.is_empty() || p.starts_with(&format!("{}/", u))))
         .map(|(p, _)| p.clone())
         .collect();
+    // Gone at two looks in a row: a program that saves by moving the old file away and the new one
+    // in leaves a moment with no file, which is not a deletion to tell the others about.
+    let before = std::mem::replace(&mut f.st.lock().unwrap().missing, missing.iter().cloned().collect());
     // Deepest first, so a folder's contents are gone on the others before the folder is.
-    for p in missing.iter().rev() {
+    for p in missing.iter().rev().filter(|p| before.contains(*p)) {
         if fs::symlink_metadata(folder_path(&f.root, p)).is_err() && !ignored_path(&rules, p) {
             let was_dir = ix.entries.get(p).is_some_and(|e| e.hash == "dir");
             ix.local_change(&me, p, 0, 0, String::new(), true);
@@ -241,6 +268,8 @@ fn pull(f: &Folder, p: &Peer) -> Result<(), String> {
     let seq = v["seq"].as_u64().ok_or("no changes in the answer")?;
     let mut upto = if seq < since { 0 } else { seq }; // below: its index started over, so take everything again
     crate::git::from_peer(f, p, &v["git"]);
+    let open: Vec<String> = v["open"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).filter(|x| safe_path(x)).take(200).map(String::from).collect();
+    f.st.lock().unwrap().others_open.insert(p.id.clone(), (open, now_ms()));
     let entries: Vec<(String, Entry)> = serde_json::from_value(v["entries"].clone()).unwrap_or_default();
     let rules = f.rules.lock().unwrap().clone();
     let (mut pending, mut last_err) = (0, String::new());
@@ -358,11 +387,11 @@ fn step(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<(), String> {
     match act {
         Act::Record => ix.take_remote(path, re, 0),
         Act::Merge => ix.merge_vv(path, &re.vv),
-        Act::Delete => match remove(&full, l.as_ref().unwrap()) {
-            Ok(()) => {
+        Act::Delete => match aside(f, &full, l.as_ref().unwrap()).and_then(|kept| remove(&full, l.as_ref().unwrap()).map(|_| kept)) {
+            Ok(kept) => {
                 ix.take_remote(path, re, 0);
-                if l.as_ref().is_some_and(|e| e.hash != "dir") {
-                    f.note("deleted", path, &re.by);
+                if let Some(l) = l.as_ref().filter(|e| e.hash != "dir") {
+                    f.note_kept("deleted", path, &re.by, if kept { &l.hash } else { "" }, &l.by);
                 }
             }
             // A folder that still has things in it here: they are newer than the deletion, so it is
@@ -374,10 +403,35 @@ fn step(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<(), String> {
             }
             Err(e) => return Err(format!("cannot delete: {}", e)),
         },
-        Act::Fetch(conflict) => {
+        Act::Fetch(mut conflict) => {
+            // The version here that this one replaces is put aside, never lost: a save from a
+            // program that still showed the old text replaces someone's work without any clash.
+            let old = l.as_ref().filter(|e| !conflict && tmp.is_some() && !e.deleted && e.is_file() && full.is_file());
+            let mut kept = false;
+            if let Some(old) = old {
+                match aside(f, &full, old) {
+                    Ok(k) => kept = k,
+                    Err(e) => {
+                        let _ = tmp.map(fs::remove_file);
+                        return Err(format!("cannot write (open in another program?): {}", e));
+                    }
+                }
+                // Saved here in the instant since it was checked: that save stays, beside the new one.
+                let now_there = f.kept_dir.join(&old.hash);
+                if kept && !fs::metadata(&now_there).is_ok_and(|m| m.len() == old.size && mtime(&m) == old.mtime) {
+                    let copy = conflict_name(&full, &app().cfg().device_name);
+                    if fs::rename(&now_there, &copy).is_err() {
+                        let _ = fs::copy(&now_there, &copy);
+                    }
+                    (kept, conflict) = (false, true);
+                } else if kept {
+                    f.stamp_kept(&old.hash);
+                }
+            }
+            let renamed_aside = conflict && old.is_none();
             let put = || -> io::Result<()> {
                 fs::create_dir_all(full.parent().unwrap())?;
-                if conflict {
+                if renamed_aside {
                     fs::rename(&full, conflict_name(&full, &app().cfg().device_name))?;
                 }
                 match (&tmp, re.hash.strip_prefix("link:")) {
@@ -388,17 +442,35 @@ fn step(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<(), String> {
             };
             if let Err(e) = put() {
                 let _ = tmp.map(fs::remove_file);
+                if let Some(old) = old.filter(|_| kept) {
+                    let _ = fs::rename(f.kept_dir.join(&old.hash), &full).or_else(|_| fs::copy(f.kept_dir.join(&old.hash), &full).map(|_| ()));
+                }
                 return Err(format!("cannot write (open in another program?): {}", e));
             }
             let mt = if re.is_file() { fs::metadata(&full).map_or(re.mtime, |m| mtime(&m)) } else { 0 };
             ix.take_remote(path, re, mt);
             if re.is_file() {
-                f.note(if conflict { "conflict" } else { "got" }, path, &re.by);
+                let (hash, over) = old.filter(|_| kept).map_or(("", ""), |o| (o.hash.as_str(), o.by.as_str()));
+                f.note_kept(if conflict { "conflict" } else { "got" }, path, &re.by, hash, over);
             }
         }
         Act::Nothing => {}
     }
     Ok(())
+}
+
+/// Puts the file here aside before another laptop's version or deletion takes its place. Ok(false)
+/// for what is not a file (nothing to keep) or when it could only be left where it is.
+fn aside(f: &Folder, full: &Path, old: &Entry) -> io::Result<bool> {
+    if old.deleted || !old.is_file() || !full.is_file() {
+        return Ok(false);
+    }
+    match f.keep(full, &old.hash) {
+        true => Ok(true),
+        // Still there and not movable: open in a program (Windows), so it is tried again.
+        false if full.exists() => Err(io::Error::other("the file is in use")),
+        false => Ok(false),
+    }
 }
 
 /// Gets the file into the folder's scratch space: from a file here with the same content when there
@@ -467,7 +539,7 @@ mod tests {
         fs::write(dir.join(".gitignore"), "node_modules/\n*.log\n!keep.log\n/build\ndocs/*.tmp\n").unwrap();
         fs::write(dir.join("web/.gitignore"), "*.tmp\n/local\n!important.log\n").unwrap();
         let (mut r, mut items, mut bad) = (Vec::new(), Vec::new(), Vec::new());
-        walk(&dir, "", &mut r, &mut items, &mut bad);
+        walk(&dir, "", &mut r, &mut items, &mut bad, &mut Vec::new());
         assert!(ignored(&r, "node_modules", true) && !ignored(&r, "node_modules", false));
         assert!(ignored(&r, "x/y.log", false) && !ignored(&r, "keep.log", false));
         assert!(ignored(&r, "build", true) && !ignored(&r, "src/build", true));

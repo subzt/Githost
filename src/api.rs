@@ -89,6 +89,8 @@ pub fn handle(req: &Req) -> Resp {
     match req.path.as_str() {
         "/api/open" => drop(open::that_detached(&f.root)),
         "/api/invite" => return Resp::Json(200, pair::invite(&f.id)),
+        "/api/history" => return Resp::Json(200, history(&f, req.q("path"))),
+        "/api/restore" => return done(restore(&f, &s("path"), &s("hash"))),
         "/api/git" => return Resp::Json(200, git::status(&f)),
         "/api/git/log" => return Resp::Json(200, git::log(&f)),
         "/api/git/show" => return Resp::Json(200, git::show(&f, req.q("c"))),
@@ -140,15 +142,94 @@ fn folder_json(f: &Folder) -> Value {
     let (files, bytes) = f.idx.lock().unwrap().files_and_bytes();
     let g = f.git.lock().unwrap().clone();
     let me = a.me();
-    let activity: Vec<Value> = f.act.lock().unwrap().iter().take(60).map(|x| json!({"at": x.at, "kind": x.kind, "path": x.path, "who": a.name_of(&x.who), "mine": x.who == me})).collect();
+    let activity: Vec<Value> = f.act.lock().unwrap().iter().take(60).map(|x| event_json(f, x, &me)).collect();
+    let working = working(f, &me);
     let st = f.st.lock().unwrap();
     let invite = pair::invite_for(&a.pairing.lock().unwrap(), &f.id).map(|i| json!({"code": i.code, "until": i.until}));
     let synced = st.pending == 0 && peers.iter().all(|p| st.synced_with.get(&p.id).is_some_and(|t| now_ms() - t < 8000));
     json!({
         "id": f.id, "name": f.name(), "path": f.root.display().to_string(), "invite": invite, "files": files, "bytes": bytes,
         "pending": st.pending, "current": st.current, "error": st.error, "synced": synced, "peers": peers.iter().map(|p| &p.name).collect::<Vec<_>>(),
-        "git": {"repo": g.repo, "branch": g.branch}, "activity": activity,
+        "git": {"repo": g.repo, "branch": g.branch}, "activity": activity, "working": working,
     })
+}
+
+fn event_json(f: &Folder, x: &crate::store::Activity, me: &str) -> Value {
+    let a = app();
+    let over = if x.over.is_empty() { String::new() } else { a.name_of(&x.over) };
+    json!({"at": x.at, "kind": x.kind, "path": x.path, "who": a.name_of(&x.who), "mine": x.who == me,
+           "kept": if f.kept(&x.kept).is_some() { x.kept.as_str() } else { "" }, "over": over, "over_mine": x.over == me})
+}
+
+/// Who is on which file right now: it is open in a program on their laptop (its lock file is
+/// there), or they saved it in the last two minutes. A file two people are on is a clash coming.
+fn working(f: &Folder, me: &str) -> Vec<Value> {
+    let (a, now) = (app(), now_ms());
+    let mut on: Vec<(String, String, &str, u64)> = Vec::new(); // path, laptop id, how, when
+    {
+        let st = f.st.lock().unwrap();
+        on.extend(st.open.iter().map(|p| (p.clone(), me.to_string(), "open", now)));
+        for (id, (paths, at)) in st.others_open.iter().filter(|(_, (_, at))| now.saturating_sub(*at) < 10_000) {
+            on.extend(paths.iter().map(|p| (p.clone(), id.clone(), "open", *at)));
+        }
+    }
+    let ix = f.idx.lock().unwrap();
+    // Their clock stamps their saves, so one a little ahead still counts as just now.
+    let recent = ix.entries.iter().filter(|(_, e)| !e.deleted && e.is_file() && e.at > 0 && now.saturating_sub(e.at) < 120_000 && e.at < now + 600_000);
+    for (p, e) in recent {
+        if !on.iter().any(|(q, id, ..)| q == p && *id == e.by) {
+            on.push((p.clone(), e.by.clone(), "saved", e.at.min(now)));
+        }
+    }
+    drop(ix);
+    on.sort();
+    on.iter()
+        .map(|(p, id, how, at)| {
+            let others = on.iter().filter(|(q, i, ..)| q == p && i != id).count();
+            json!({"path": p, "who": a.name_of(id), "mine": id == me, "how": how, "at": at, "clash": others > 0})
+        })
+        .collect()
+}
+
+/// A folder's history, newest first: all of it, or one file's (and what was at a path under it).
+fn history(f: &Folder, path: &str) -> Value {
+    let me = app().me();
+    let under = format!("{}/", path);
+    let act = f.act.lock().unwrap();
+    let events: Vec<Value> = act
+        .iter()
+        .filter(|x| x.kind != "followed" && (path.is_empty() || x.path == path || x.path.starts_with(&under)))
+        .take(500)
+        .map(|x| event_json(f, x, &me))
+        .collect();
+    json!({"events": events, "total": act.len()})
+}
+
+/// Brings back a version that was put aside. What is at the path now is put aside in turn, so this
+/// can be undone the same way; the others get it as a change made here.
+fn restore(f: &Folder, path: &str, hash: &str) -> Result<String, String> {
+    let from = f.kept(hash).filter(|_| safe_path(path)).ok_or("That version is no longer kept on this laptop")?;
+    let full = folder_path(&f.root, path);
+    let scratch = f.root.join(sync::SCRATCH);
+    std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+    let tmp = scratch.join(format!("{}.restore", hash));
+    std::fs::copy(&from, &tmp).map_err(|e| e.to_string())?;
+    let now = f.idx.lock().unwrap().entries.get(path).filter(|e| !e.deleted && e.is_file()).cloned();
+    let mut put_aside = String::new();
+    if let Some(e) = now.filter(|e| full.is_file() && e.hash != hash) {
+        if f.keep(&full, &e.hash) {
+            f.stamp_kept(&e.hash);
+            put_aside = e.hash;
+        }
+    }
+    full.parent().map(std::fs::create_dir_all);
+    std::fs::rename(&tmp, &full).map_err(|e| format!("cannot write (open in another program?): {}", e))?;
+    // Its time is now, so this is the newest version everywhere.
+    if let Ok(file) = std::fs::File::options().write(true).open(&full) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+    f.note_kept("restored", path, &app().me(), &put_aside, "");
+    Ok(format!("Brought back {}", path.rsplit('/').next().unwrap_or(path)))
 }
 
 fn state() -> Value {
@@ -194,7 +275,8 @@ fn peer(req: &Req, rest: &str) -> Resp {
     match what {
         "changes" => {
             let entries = ix.changes_since(req.q("since").parse().unwrap_or(0));
-            Resp::Json(200, json!({"seq": ix.seq, "entries": entries, "git": git}))
+            let open = f.st.lock().unwrap().open.clone();
+            Resp::Json(200, json!({"seq": ix.seq, "entries": entries, "git": git, "open": open}))
         }
         "file" => {
             let (path, full) = (req.q("path"), folder_path(&f.root, req.q("path")));

@@ -135,6 +135,20 @@ pre .a { background: var(--add); } pre .d { background: var(--del); } pre .h { c
 .code .tiles > .dash { width: auto; border: 0; background: none; color: var(--ink3); }
 .code .pill { justify-content: center; }
 .hello .setup { margin: 0 0 26px; text-align: left; }
+.work { margin-bottom: 20px; padding-top: 12px; padding-bottom: 8px; }
+.wrow { display: flex; align-items: center; gap: 10px; padding: 7px 0; font-size: 13.5px; cursor: pointer; }
+.wrow + .wrow { border-top: 1px solid var(--line); }
+.wrow .how { color: var(--ink3); font-size: 12.5px; margin-left: auto; white-space: nowrap; }
+.wrow.clash { color: var(--bad); } .wrow.clash .how { color: var(--bad); font-weight: 600; }
+.live { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; animation: pulse 1.4s ease-in-out infinite; }
+.wrow.clash .live { background: var(--bad); }
+.sheet.wide { width: min(680px, calc(100vw - 32px)); }
+.hist { max-height: 56vh; overflow-y: auto; margin: 12px -6px 0; }
+.hrow { display: flex; align-items: center; gap: 10px; padding: 7px 6px; border-radius: 3px; font-size: 13.5px; }
+.hrow:hover { background: var(--soft); }
+.hrow .t { flex: 1; min-width: 0; } .hrow .w { color: var(--ink3); font-size: 12px; white-space: nowrap; }
+.hrow .sub { color: var(--ink3); font-size: 12px; }
+.tr[data-hist] { cursor: pointer; }
 
 .hello { max-width: 720px; margin: 0 auto; padding: 14vh 40px 40px; }
 .hello h1 { font-size: 40px; margin: 0 0 14px; }
@@ -281,16 +295,34 @@ function render() {
   }
   if (main.dataset.v !== f.id) {
     main.dataset.v = f.id; last = {}; mode = '';
-    main.innerHTML = '<div class="wrap"><div class="head" id="head"></div><div id="bar"></div><div id="setup"></div><div class="card"><h2 id="nowh"></h2><div id="compose"></div><div class="err" id="gerr"></div><div class="files" id="nowl"></div></div><div class="people" id="people"></div><div class="line" id="line"></div></div>';
+    main.innerHTML = '<div class="wrap"><div class="head" id="head"></div><div id="bar"></div><div id="setup"></div><div id="working"></div><div class="card"><h2 id="nowh"></h2><div id="compose"></div><div class="err" id="gerr"></div><div class="files" id="nowl"></div></div><div class="people" id="people"></div><div class="line" id="line"></div></div>';
   }
   const [d, text] = statusOf(f), inv = f.invite;
   put($('#head'), `<div class="t"><div class="status ${d === 'bad' ? 'bad' : ''}"><span class="dot ${d}"></span><span class="ell">${esc(text)}</span></div><h1>${esc(f.name)}</h1>
-    <div class="facts"><button class="mono ell" data-do="open" title="Open the folder">${esc(f.path)}</button><span>${plural(f.files, 'file')} · ${size(f.bytes)}</span>${G?.branch ? `<span class="chip">${esc(G.branch)}</span>` : ''}</div></div>
+    <div class="facts"><button class="mono ell" data-do="open" title="Open the folder">${esc(f.path)}</button><span>${plural(f.files, 'file')} · ${size(f.bytes)}</span><button data-do="history" class="link">History</button>${G?.branch ? `<span class="chip">${esc(G.branch)}</span>` : ''}</div></div>
     <div class="side"><span class="stack">${[S.device.name, ...f.peers].map(n => av(n, 'lg')).join('')}</span>
     <button class="btn ghost" data-do="invite">${inv ? `Code <span class="mono" style="color:var(--pri-t);font-weight:600;letter-spacing:.08em">${inv.code}</span>` : 'Invite'}</button>
     <button class="icon" data-do="menu"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></button></div>`);
   put($('#bar'), d === 'busy' ? '<div class="bar"></div>' : '');
-  renderSetup(); renderNow(); renderLine(f);
+  renderSetup(); renderWorking(f); renderNow(); renderLine(f);
+}
+
+// Who is on which file right now. Two people on one file is shown in red, and said once.
+const base = p => p.split('/').pop();
+let clashSaid = new Set();
+function renderWorking(f) {
+  const byFile = new Map();
+  for (const w of f.working || []) { if (!byFile.has(w.path)) byFile.set(w.path, []); byFile.get(w.path).push(w); }
+  const rows = [...byFile].sort((x, y) => Math.max(...y[1].map(w => w.at)) - Math.max(...x[1].map(w => w.at))).slice(0, 12).map(([path, ws]) => {
+    const clash = new Set(ws.map(w => w.who)).size > 1, mine = ws.some(w => w.mine);
+    const people = [...new Set(ws.map(w => w.who))];
+    const how = clash ? (mine ? `${names(people.filter(n => n !== S.device.name).map(label))} and you` : names(people.map(label))) + ' at once'
+      : `${ws[0].mine ? 'You' : label(ws[0].who)} · ${ws.some(w => w.how === 'open') ? 'has it open'.replace('has', ws[0].mine ? 'have' : 'has') : 'saved ' + ago(ws[0].at)}`;
+    if (clash && mine && !clashSaid.has(f.id + path)) { clashSaid.add(f.id + path); toast(`${names(people.filter(n => n !== S.device.name).map(label))} is working on ${base(path)} too`); }
+    if (!clash) clashSaid.delete(f.id + path);
+    return `<div class="wrow ${clash ? 'clash' : ''}" data-hist="${esc(path)}" title="${esc(path)}"><span class="live"></span><span class="stack">${people.map(n => av(n, 'sm')).join('')}</span><span class="ell">${pathHtml(path)}</span><span class="how">${esc(how)}</span></div>`;
+  });
+  put($('#working'), rows.length ? `<div class="card work"><h2>Working now</h2>${rows.join('')}</div>` : '');
 }
 
 function renderSetup() {
@@ -354,7 +386,7 @@ function renderNow() {
   const tot = (G?.changes || []).reduce((t, c) => [t[0] + (c.added || 0), t[1] + (c.removed || 0)], [0, 0]);
   put($('#nowh'), `Now${n ? ` · ${plural(n, 'change')} <span style="letter-spacing:0">${nums(tot[0], tot[1])}</span>` : ''}${G?.repo_web ? `<button class="link" style="text-transform:none;letter-spacing:0;font-weight:500" data-url="${esc(G.repo_web)}">${esc(G.repo_name)}</button>` : ''}<span class="acts">${acts}</span>`);
   put($('#gerr'), esc(G?.error || ''));
-  put($('#nowl'), want === 'commit' ? (treeHtml(G.changes, (c, d) => `<div class="tr" style="--d:${d}" title="${esc(c.path)}${c.by ? ' · ' + esc(who(c.by)) : ''}"><span class="gap"></span>${c.by ? av(c.by, 'sm') : '<span class="av sm" style="opacity:0"></span>'}<span class="ell">${esc(c.name)}</span>${kindTag(c.kind)}${stat(c.added, c.removed)}</div>`, 'now')
+  put($('#nowl'), want === 'commit' ? (treeHtml(G.changes, (c, d) => `<div class="tr" data-hist="${esc(c.path)}" style="--d:${d}" title="${esc(c.path)}${c.by ? ' · ' + esc(who(c.by)) : ''} · click for its history"><span class="gap"></span>${c.by ? av(c.by, 'sm') : '<span class="av sm" style="opacity:0"></span>'}<span class="ell">${esc(c.name)}</span>${kindTag(c.kind)}${stat(c.added, c.removed)}</div>`, 'now')
     || '<div class="none" style="padding:10px 8px 0">Everything is committed.</div>') : '');
 }
 
@@ -371,13 +403,15 @@ function renderLine(f) {
   renderPeople();
   const groups = [];
   for (const a of f.activity.filter(a => a.kind !== 'followed')) {
-    const verb = a.kind === 'deleted' ? 'deleted' : a.kind === 'conflict' ? 'conflict' : 'changed', name = a.mine ? S.device.name : a.who, g = groups.at(-1);
+    const verb = a.kind === 'deleted' ? 'deleted' : a.kind === 'conflict' ? 'conflict' : a.kind === 'restored' ? 'brought back' : 'changed', name = a.mine ? S.device.name : a.who, g = groups.at(-1);
+    if (a.kept && a.over_mine && !a.mine && a.kind !== 'conflict') { groups.push({ at: a.at, first: a.at, name, verb: 'over', paths: [a.path], kept: a.kept, gone: a.kind === 'deleted' }); continue; }
     if (g && g.name === name && g.verb === verb && verb !== 'conflict' && g.first - a.at < 300000) { if (!g.paths.includes(a.path)) g.paths.push(a.path); }
     else groups.push({ at: a.at, first: a.at, name, verb, paths: [a.path] });
   }
   const items = [...groups.map(g => ({ ...g, t: 'a' })), ...(L?.commits || []).map(c => ({ ...c, t: 'c' }))].sort((x, y) => y.at - x.at);
   put($('#line'), items.map(i => i.t === 'c' ? commitHtml(i) : `<div class="ev a">${av(i.name, 'sm')}<span class="ell">${i.verb === 'conflict'
       ? `<b>${esc(i.paths[0].split('/').pop())}</b> was changed here and by ${esc(who(i.name))}, so both copies are kept`
+      : i.verb === 'over' ? `${esc(who(i.name))} ${i.gone ? 'deleted' : 'saved over'} your version of <b style="color:var(--ink);font-weight:500">${esc(base(i.paths[0]))}</b></span><button class="link" style="flex:none;font-size:13px" data-restore="${i.kept}" data-path="${esc(i.paths[0])}">Bring yours back</button><span>`
       : `${esc(who(i.name))} ${i.verb} <b style="color:var(--ink);font-weight:500">${esc(i.paths[0].split('/').pop())}</b>${i.paths.length > 1 ? ` and ${plural(i.paths.length - 1, 'other')}` : ''}`}</span><span class="when">${ago(i.at)}</span></div>`).join('')
     || `<div class="none">${G?.repo ? 'No commits yet.' : 'What anyone changes shows up here as it happens.'}</div>`);
 }
@@ -487,6 +521,30 @@ async function inviteSheet(f) {
     tick();
   } catch (e) { toast(e.message); }
 }
+// Who did what to which file, newest first; a version that was replaced or deleted comes back with one button.
+const said = e => e.kind === 'deleted' ? 'deleted' : e.kind === 'conflict' ? 'saved at the same moment as this laptop (both copies kept)' : e.kind === 'restored' ? 'brought back an older version of' : 'saved';
+async function historySheet(path) {
+  const f = folder(); if (!f) return;
+  sheet(`<h3>${path ? 'History of ' + esc(base(path)) : 'History of ' + esc(f.name)}</h3>
+    <p style="margin-bottom:10px">Every save and deletion, on any laptop, as this laptop saw it. A version someone else replaced or deleted is kept here for 30 days.</p>
+    ${path ? `<div class="sub mono" style="color:var(--ink3);font-size:12px">${esc(path)} · <button class="link" id="allh">All files</button></div>` : '<input class="field" id="hq" placeholder="Filter by file or person" spellcheck="false">'}
+    <div class="hist" id="hl"><div class="none">Loading…</div></div>
+    <div class="foot"><button class="btn" data-close>Done</button></div>`, async (sh, close, fail) => {
+    sh.firstElementChild.classList.add('wide');
+    let events = [];
+    const draw = () => {
+      const q = ($('#hq', sh)?.value || '').toLowerCase();
+      const list = events.filter(e => !q || e.path.toLowerCase().includes(q) || e.who.toLowerCase().includes(q) || label(e.who).toLowerCase().includes(q));
+      $('#hl', sh).innerHTML = list.map(e => `<div class="hrow">${av(e.who, 'sm')}<div class="t"><div class="ell"><b style="font-weight:600">${esc(e.mine ? 'You' : label(e.who))}</b> ${said(e)} ${path ? '' : `<button class="link" data-hist="${esc(e.path)}">${esc(base(e.path))}</button>`}</div>
+        ${path ? '' : `<div class="sub mono ell">${esc(e.path)}</div>`}${e.over ? `<div class="sub">in place of ${e.over_mine ? 'your' : esc(label(e.over)) + "'s"} version</div>` : ''}</div>
+        ${e.kept ? `<button class="btn ghost" data-restore="${e.kept}" data-path="${esc(e.path)}">Bring back the version before</button>` : ''}<span class="w">${new Date(e.at).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</span></div>`).join('')
+        || `<div class="none">${events.length ? 'Nothing matches.' : 'Nothing has changed yet.'}</div>`;
+    };
+    $('#hq', sh)?.addEventListener('input', draw);
+    $('#allh', sh)?.addEventListener('click', () => { close(); historySheet(''); });
+    try { events = (await api(`/api/history?f=${f.id}&path=${encodeURIComponent(path || '')}`)).events; draw(); } catch (e) { fail(e); }
+  });
+}
 function settingsSheet() {
   sheet(`<h3>Settings</h3>
     <div class="set"><div class="k">This laptop</div><div class="row"><input class="field" id="nm" value="${esc(S.device.name)}"><button class="btn ghost" id="sv">Save</button></div></div>
@@ -504,7 +562,7 @@ function settingsSheet() {
 }
 function menu(anchor) {
   const f = folder(), r = anchor.getBoundingClientRect();
-  document.body.insertAdjacentHTML('beforeend', `<div class="menu" style="top:${r.bottom + 6}px;right:${Math.max(8, innerWidth - r.right)}px"><button data-do="open">Open folder</button><button data-do="invite">${f.invite ? 'Show the invite' : 'Invite'}</button><button data-m class="danger">Stop syncing this folder</button></div>`);
+  document.body.insertAdjacentHTML('beforeend', `<div class="menu" style="top:${r.bottom + 6}px;right:${Math.max(8, innerWidth - r.right)}px"><button data-do="open">Open folder</button><button data-do="history">History</button><button data-do="invite">${f.invite ? 'Show the invite' : 'Invite'}</button><button data-m class="danger">Stop syncing this folder</button></div>`);
   const m = document.body.lastElementChild;
   setTimeout(() => document.addEventListener('click', () => m.remove(), { once: true }));
   $('[data-m]', m).onclick = () => sheet(`<h3>Stop syncing ${esc(f.name)}?</h3><p>The files stay on this laptop. Changes stop going to and coming from the others.</p>${buttons('Stop syncing', true)}`, (sh, close) => {
@@ -519,8 +577,13 @@ async function run(path, body) {
 }
 
 document.addEventListener('click', async e => {
-  const t = e.target.closest('[data-f],[data-dir],[data-do],[data-url],[data-c],[data-file]'), d = t?.dataset;
+  const t = e.target.closest('[data-restore],[data-hist],[data-f],[data-dir],[data-do],[data-url],[data-c],[data-file]'), d = t?.dataset;
   if (!t) return;
+  if (d.restore) {
+    try { toast((await api('/api/restore', { f: sel, path: d.path, hash: d.restore })).message); document.querySelectorAll('.shade').forEach(x => x.remove()); tick(); } catch (err) { toast(err.message); }
+    return;
+  }
+  if (d.hist !== undefined) { document.querySelectorAll('.shade').forEach(x => x.remove()); return historySheet(d.hist); }
   if (d.f) return d.f !== sel && select(d.f);
   if (d.dir) { closed.has(d.dir) ? closed.delete(d.dir) : closed.add(d.dir); delete last.nowl; return redraw(); }
   if (d.url) return api('/api/open-url', { url: d.url });
@@ -543,7 +606,7 @@ document.addEventListener('click', async e => {
       (sh, close, fail) => $('#go', sh).onclick = () => api('/api/git/identity', { f: sel, name: $('#nm', sh).value, email: $('#em', sh).value }).then(() => { close(); gitTick(); }, fail)),
     connect: () => run('/api/git/connect', { url: $('#url').value }),
     commit: async () => { if (await run('/api/git/commit', { message: $('#msg').value }) && $('#msg')) $('#msg').value = ''; },
-    pull: () => run('/api/git/pull'), push: () => run('/api/git/push'),
+    pull: () => run('/api/git/pull'), push: () => run('/api/git/push'), history: () => historySheet(''),
     fix: () => api('/api/setup/fix', { what: d.what }).then(setupTick, e => toast(e.message)),
     'setup-cancel': () => api('/api/setup/cancel', {}).then(setupTick),
     'copy-code': () => navigator.clipboard.writeText(U?.task?.code || '').then(() => toast('Copied'), () => toast('Select the code and copy it')),
