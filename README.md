@@ -120,6 +120,25 @@ what they and you share:
   one agent's `git checkout` or `git stash` would rewrite everyone's files). **Copy a first message
   for your agent** gives the same in one paragraph to paste.
 
+**The `githost` command** is how agents (and people in a terminal) use all of this. Githost puts
+it on the path when it starts (`~/.local/bin/githost`, or `githost.cmd` on Windows):
+
+```
+githost status                         who has claimed what, clashes, newest board messages
+githost who <file>                     who has a file, and who is on it right now
+githost claim <file>... -m "doing X"   take files or folders; refused if someone has them
+githost release [<file>...]            give them back
+githost say "message"                  post on the board
+```
+
+**Claims are enforced.** A claim is refused when someone else has the file, naming who and what
+they are doing. If a laptop changes a claimed file anyway, the change stays on that laptop: the
+window and `githost status` say it is not shared, the claimer is told on the board, and the
+claimer's own work keeps arriving, merged into the held change where the lines differ (a held
+change that clashes is put aside, where it can be brought back). It goes out when the claim is
+released. With `GITHOST_AGENT` set (or under Claude Code or Codex, which are recognised), claims,
+board messages and changes made under a claim read "Ravi's Claude" rather than "Ravi".
+
 `.githost/` travels between laptops but is left out of commits (through each laptop's
 `.git/info/exclude`). The rules ask agents to behave; nothing stops one that ignores them, which
 is what the kept versions and conflict copies below are for.

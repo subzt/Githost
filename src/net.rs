@@ -274,6 +274,28 @@ pub fn request(method: &str, addr: SocketAddr, target: &str, headers: &[(&str, S
     Ok(Reply { status, len: h.get("content-length").and_then(|v| v.parse().ok()), body: Box::new(body), sealed: false, prefix })
 }
 
+/// A request with a JSON body to the app running on this laptop (what the `githost` command sends).
+pub fn post_local(port: u16, path: &str, body: &Value) -> io::Result<Value> {
+    let s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2))?;
+    s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let b = serde_json::to_vec(body).unwrap();
+    (&s).write_all(
+        format!(
+            "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-FS: 1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            path,
+            port,
+            b.len()
+        )
+        .as_bytes(),
+    )?;
+    (&s).write_all(&b)?;
+    let mut r = BufReader::new(s);
+    let (_, h) = read_head(&mut r)?;
+    let mut v = Vec::new();
+    r.take(h.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(u64::MAX)).read_to_end(&mut v)?;
+    serde_json::from_slice(&v).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 #[derive(Clone)]
 pub struct Peer {
     pub id: String,

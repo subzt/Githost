@@ -83,6 +83,9 @@ pub struct Entry {
     /// changed apart are merged from the newest one both have in their line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anc: Vec<String>,
+    /// The coding agent that had claimed the file when this version was saved, if one had.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
     /// For a copy kept beside a file after a clash: the file it is the other version of.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub of: String,
@@ -218,6 +221,66 @@ pub struct Activity {
     /// Whose version that was.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub over: String,
+    /// The coding agent that made the change, when it was made under an agent's claim.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+}
+
+/// What a laptop says it is working on (its file under .githost/now/): the files it has claimed,
+/// what it is doing, and which coding agent is doing it, if one is.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Claim {
+    pub by: String,
+    pub agent: String,
+    pub doing: String,
+    pub files: Vec<String>,
+    pub at: u64,
+}
+
+impl Claim {
+    /// From the file's text: lines starting Doing:, Files: (comma or space separated) and Agent:.
+    pub fn parse(text: &str, by: &str, at: u64) -> Claim {
+        let line = |key: &str| {
+            text.lines().find_map(|l| {
+                let l = l.trim();
+                (l.len() > key.len() && l[..key.len()].eq_ignore_ascii_case(key)).then(|| l[key.len()..].trim().to_string())
+            })
+        };
+        let files = line("files:").or_else(|| line("file:")).unwrap_or_default();
+        let files = files
+            .split([',', ' ', '\t'])
+            .map(|x| x.trim().trim_matches('`').trim_start_matches("./").to_string())
+            .filter(|x| x.len() > 1)
+            .collect();
+        Claim { by: by.into(), agent: line("agent:").unwrap_or_default(), doing: line("doing:").unwrap_or_default(), files, at }
+    }
+
+    pub fn text(&self) -> String {
+        let mut t = String::new();
+        if !self.doing.is_empty() {
+            t += &format!("Doing: {}\n", self.doing);
+        }
+        if !self.files.is_empty() {
+            t += &format!("Files: {}\n", self.files.join(", "));
+        }
+        if !self.agent.is_empty() && !t.is_empty() {
+            t += &format!("Agent: {}\n", self.agent);
+        }
+        t
+    }
+
+    /// A claim on a file, or on a folder (written with or without / at its end) and all in it.
+    pub fn covers(&self, path: &str) -> bool {
+        self.files.iter().any(|c| {
+            let c = c.trim_end_matches('/');
+            path == c || path.strip_prefix(c).is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+}
+
+/// Who has a path: of the laptops claiming it, the one that claimed first.
+pub fn owner<'a>(claims: &'a [Claim], path: &str) -> Option<&'a Claim> {
+    claims.iter().filter(|c| c.covers(path)).min_by(|a, b| (a.at, &a.by).cmp(&(b.at, &b.by)))
 }
 
 /// How much history is held in memory and read back at start.
@@ -242,6 +305,11 @@ pub struct Status {
     pub missing: std::collections::HashSet<String>,
     /// The files each other laptop has open, and when it said so.
     pub others_open: HashMap<String, (Vec<String>, u64)>,
+    /// What every laptop has claimed, as of the last look.
+    pub claims: Vec<Claim>,
+    /// Files changed here that another laptop has claimed, with whose they are: the change stays
+    /// on this laptop until the claim is released.
+    pub held: HashMap<String, String>,
     /// How far ahead of this laptop's clock each other laptop's is, in ms.
     pub clock: HashMap<String, i64>,
     /// Files the others have that cannot exist under their name on this system.
@@ -264,6 +332,8 @@ pub struct Folder {
     pub git: Mutex<crate::git::State>,
     pub git_busy: AtomicBool,
     pub gone: AtomicBool,
+    /// Claims already read from .githost/now/, by path, with the hash they were read at.
+    pub now_cache: Mutex<HashMap<String, (String, Claim)>>,
     /// Board messages already read, by path, with the hash they were read at.
     pub board_cache: Mutex<HashMap<String, (String, String)>>,
     ix_file: PathBuf,
@@ -282,7 +352,21 @@ impl Folder {
 
     /// As note, for a change that replaced a version put aside under `kept` (made by `over`).
     pub fn note_kept(&self, kind: &str, path: &str, who: &str, kept: &str, over: &str) {
-        let ev = Activity { at: now_ms(), kind: kind.into(), path: path.into(), who: who.into(), kept: kept.into(), over: over.into() };
+        // A change made here under an agent's claim carries the agent's name.
+        let agent = if who == app().me() { self.my_agent(path) } else { String::new() };
+        self.note_full(kind, path, who, kept, over, &agent);
+    }
+
+    /// The agent this laptop has the path claimed for, if it has.
+    pub fn my_agent(&self, path: &str) -> String {
+        let me = app().me();
+        owner(&self.st.lk().claims, path).filter(|c| c.by == me).map(|c| c.agent.clone()).unwrap_or_default()
+    }
+
+    pub fn note_full(&self, kind: &str, path: &str, who: &str, kept: &str, over: &str, agent: &str) {
+        let agent = agent.to_string();
+        let ev =
+            Activity { at: now_ms(), kind: kind.into(), path: path.into(), who: who.into(), kept: kept.into(), over: over.into(), agent };
         let mut a = self.act.lk();
         if let Ok(mut out) = fs::OpenOptions::new().create(true).append(true).open(&self.hist_file) {
             use std::io::Write;
@@ -471,6 +555,7 @@ impl App {
             git_busy: Default::default(),
             gone: Default::default(),
             board_cache: Default::default(),
+            now_cache: Default::default(),
             hist_file: dir.join(format!("{}.history.jsonl", fc.id)),
             kept_dir: dir.join(format!("{}.kept", fc.id)),
             base_dir: dir.join(format!("{}.base", fc.id)),

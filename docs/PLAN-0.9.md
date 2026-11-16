@@ -18,7 +18,7 @@ or breaking each other's build. Same network only; that is the design.
 8. Automatic merging: two saves of one file that touch different lines are combined.
 9. Clash view: when lines really conflict, both versions side by side, picked per section.
 
-## Part 3: make agents cooperate
+## Part 3: make agents cooperate (done; 13 tried with one agent, not yet two real ones)
 
 10. A `githost` command for agents: `claim`, `release`, `say`, `status`, `who`.
 11. Enforced claims: a save to a file someone else has claimed is held back as a draft.

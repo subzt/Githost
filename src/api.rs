@@ -35,6 +35,11 @@ pub fn handle(req: &Req) -> Resp {
         ("GET", "/api/setup") => return Resp::Json(200, crate::setup::state()),
         ("POST", "/api/setup/fix") => return done(crate::setup::fix(&s("what"))),
         ("POST", "/api/setup/autostart") => return done(crate::setup::set_autostart_now(req.body["on"] == true).map(|_| "Saved".into())),
+        ("POST", "/api/cli") => {
+            let args: Vec<String> =
+                req.body["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+            return done(cli(&s("cwd"), &args, s("agent").trim()));
+        }
         ("POST", "/api/setup/cancel") => {
             crate::setup::cancel();
             return ok();
@@ -206,6 +211,8 @@ fn folder_json(f: &Folder) -> Value {
         "git": {"repo": g.repo, "branch": g.branch}, "activity": activity, "working": working, "skipped": st.skipped, "unportable": st.unportable,
         "members": members,
         "clashes": clashes,
+        "held": st.held.iter().map(|(p, by)| json!({"path": p, "by": a.name_of(by)})).collect::<Vec<_>>(),
+        "claims": st.claims.iter().map(|c| json!({"who": a.name_of(&c.by), "mine": c.by == me, "agent": c.agent, "doing": c.doing, "files": c.files})).collect::<Vec<_>>(),
         "plain": peers.iter().filter(|p| st.plain.contains(&p.id)).map(|p| &p.name).collect::<Vec<_>>(),
     })
 }
@@ -213,7 +220,7 @@ fn folder_json(f: &Folder) -> Value {
 fn event_json(f: &Folder, x: &crate::store::Activity, me: &str) -> Value {
     let a = app();
     let over = if x.over.is_empty() { String::new() } else { a.name_of(&x.over) };
-    json!({"at": x.at, "kind": x.kind, "path": x.path, "who": a.name_of(&x.who), "mine": x.who == me,
+    json!({"at": x.at, "kind": x.kind, "path": x.path, "who": a.name_of(&x.who), "mine": x.who == me, "agent": x.agent,
            "kept": if f.kept(&x.kept).is_some() { x.kept.as_str() } else { "" }, "over": over, "over_mine": x.over == me})
 }
 
@@ -249,6 +256,214 @@ fn working(f: &Folder, me: &str) -> Vec<Value> {
         .collect()
 }
 
+/// A path typed in a terminal inside a shared folder, as the folder knows it: relative to the
+/// folder, with / between parts. None when it points outside the folder.
+fn in_folder(root: &Path, cwd: &Path, typed: &str) -> Option<String> {
+    let typed = typed.replace('\\', "/");
+    // A full path is taken from the folder's top, any other from where the command was typed.
+    let (mut parts, rest): (Vec<String>, String) = match Path::new(&typed).is_absolute() {
+        true => (Vec::new(), Path::new(&typed).strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/")),
+        false => (cwd.strip_prefix(root).ok()?.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect(), typed),
+    };
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()?),
+            p => parts.push(p.to_string()),
+        }
+    }
+    let rel = parts.join("/");
+    safe_path(&rel).then_some(rel)
+}
+
+/// The `githost` command, for people and coding agents in a terminal inside a shared folder.
+fn cli(cwd: &str, args: &[String], agent: &str) -> Result<String, String> {
+    let a = app();
+    let cwd = Path::new(cwd)
+        .canonicalize()
+        .map(|c| PathBuf::from(c.display().to_string().trim_start_matches(r"\\?\")))
+        .unwrap_or_else(|_| PathBuf::from(cwd));
+    let f =
+        a.all().into_iter().find(|f| cwd.starts_with(&f.root)).ok_or("This is not inside a folder shared with Githost on this laptop")?;
+    let me = a.me();
+    let who = |c: &crate::store::Claim| if c.agent.is_empty() { a.name_of(&c.by) } else { format!("{}'s {}", a.name_of(&c.by), c.agent) };
+    let (claims, held) = {
+        let st = f.st.lk();
+        (st.claims.clone(), st.held.clone())
+    };
+    let mine_file = format!("{}{}.md", NOW, file_safe(&a.cfg().device_name));
+    let mut mine =
+        crate::store::Claim::parse(&std::fs::read_to_string(folder_path(&f.root, &mine_file)).unwrap_or_default(), &me, now_ms());
+    let save = |c: &crate::store::Claim| {
+        let full = folder_path(&f.root, &mine_file);
+        full.parent().map(std::fs::create_dir_all);
+        std::fs::write(full, c.text()).map_err(|e| e.to_string())
+    };
+    // The words after the command: -m takes the next one, the rest are files.
+    let (mut files, mut doing, mut i) = (Vec::new(), None, 1);
+    while i < args.len() {
+        match args[i].as_str() {
+            "-m" | "--message" => {
+                doing = args.get(i + 1).cloned();
+                i += 1;
+            }
+            _ if args[0] == "say" => {}
+            p => files.push(in_folder(&f.root, &cwd, p).ok_or(format!("{} is not in {}", p, f.name()))?),
+        }
+        i += 1;
+    }
+    match args.first().map(String::as_str) {
+        Some("claim") => {
+            if files.is_empty() {
+                return Err("Name the files: githost claim src/login.ts -m \"what you are doing\"".into());
+            }
+            // Refused whole when anyone else has any of them, saying who and what they are doing.
+            let taken: Vec<String> = files
+                .iter()
+                .filter_map(|p| {
+                    claims
+                        .iter()
+                        .find(|c| {
+                            c.by != me
+                                && (c.covers(p)
+                                    || c.files
+                                        .iter()
+                                        .any(|x| crate::store::Claim { files: vec![p.clone()], ..Default::default() }.covers(x)))
+                        })
+                        .map(|c| (p, c))
+                })
+                .map(|(p, c)| {
+                    format!("{} is claimed by {}{}", p, who(c), if c.doing.is_empty() { String::new() } else { format!(" ({})", c.doing) })
+                })
+                .collect();
+            if !taken.is_empty() {
+                return Err(format!("Not claimed. {}. Work on something else, or ask on the board: githost say \"...\"", taken.join("; ")));
+            }
+            for p in files {
+                if !mine.covers(&p) {
+                    mine.files.push(p);
+                }
+            }
+            if let Some(d) = doing {
+                mine.doing = d;
+            }
+            mine.agent = agent.to_string();
+            save(&mine)?;
+            Ok(format!("Claimed: {}. Others are kept off these until you run: githost release", mine.files.join(", ")))
+        }
+        Some("release") => {
+            let before = mine.files.len();
+            match files.is_empty() {
+                true => mine.files.clear(),
+                false => mine.files.retain(|x| !files.contains(x)),
+            }
+            if mine.files.is_empty() {
+                mine.doing.clear();
+            }
+            save(&mine)?;
+            Ok(format!(
+                "Released {}. {}",
+                before - mine.files.len(),
+                if mine.files.is_empty() { "You hold nothing now.".to_string() } else { format!("Still yours: {}", mine.files.join(", ")) }
+            ))
+        }
+        Some("say") => {
+            let text = args[1..].join(" ");
+            if text.trim().is_empty() {
+                return Err("Say what? githost say \"finished the login form\"".into());
+            }
+            let rel = format!(
+                "{}{}-{}-{}{}.md",
+                BOARD,
+                now_ms(),
+                file_safe(&a.cfg().device_name),
+                crate::hex(&crate::random(2)),
+                if agent.is_empty() { String::new() } else { format!("~{}", file_safe(agent)) }
+            );
+            let full = folder_path(&f.root, &rel);
+            full.parent().map(std::fs::create_dir_all);
+            std::fs::write(full, format!("{}\n", text.trim())).map_err(|e| e.to_string())?;
+            Ok("Posted on the board".into())
+        }
+        Some("who") => {
+            let p = files.first().ok_or("Name a file: githost who src/login.ts")?;
+            let mut out = Vec::new();
+            match crate::store::owner(&claims, p) {
+                Some(c) if c.by == me => out.push(format!("{} is yours (claimed)", p)),
+                Some(c) => out.push(format!(
+                    "{} is claimed by {}{}. Do not change it.",
+                    p,
+                    who(c),
+                    if c.doing.is_empty() { String::new() } else { format!(": {}", c.doing) }
+                )),
+                None => out.push(format!("Nobody has claimed {}", p)),
+            }
+            for w in working(&f, &me).iter().filter(|w| w["path"] == p.as_str() && w["mine"] != true) {
+                out.push(format!(
+                    "{} {} right now",
+                    w["who"].as_str().unwrap_or(""),
+                    if w["how"] == "open" { "has it open" } else { "saved it" }
+                ));
+            }
+            Ok(out.join("\n"))
+        }
+        Some("status") => {
+            let mut out = vec![format!("{}: {}", f.name(), f.root.display())];
+            let peers = net::for_folder(&f.id);
+            out.push(match peers.is_empty() {
+                true => "No other laptop is here right now".into(),
+                false => format!("Here now: {}", peers.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", ")),
+            });
+            out.push(String::new());
+            out.push(if claims.is_empty() { "Nothing is claimed.".into() } else { "Claimed:".into() });
+            for c in &claims {
+                out.push(format!(
+                    "  {}{}: {}{}",
+                    if c.by == me { "you" } else { "" },
+                    if c.by == me { String::new() } else { who(c) },
+                    if c.files.is_empty() { "(no files)".to_string() } else { c.files.join(", ") },
+                    if c.doing.is_empty() { String::new() } else { format!("  [{}]", c.doing) }
+                ));
+            }
+            if !held.is_empty() {
+                out.push(String::new());
+                out.push("Changed here but NOT shared, because someone else has claimed them:".into());
+                out.extend(held.iter().map(|(p, by)| format!("  {} (claimed by {})", p, a.name_of(by))));
+            }
+            let clashes: Vec<String> = f
+                .idx
+                .lk()
+                .entries
+                .iter()
+                .filter(|(_, e)| !e.deleted && !e.of.is_empty())
+                .map(|(p, e)| format!("  {} (the other version is {})", e.of, p))
+                .collect();
+            if !clashes.is_empty() {
+                out.push(String::new());
+                out.push("Clashes to settle (merge the copy into the file, then delete the copy):".into());
+                out.extend(clashes);
+            }
+            let b = board(&f);
+            let all = b["messages"].as_array().cloned().unwrap_or_default();
+            let msgs: Vec<String> = all[all.len().saturating_sub(6)..]
+                .iter()
+                .map(|m| {
+                    let (who, agent) = (m["who"].as_str().unwrap_or(""), m["agent"].as_str().unwrap_or(""));
+                    let from = if agent.is_empty() { who.to_string() } else { format!("{}'s {}", who, agent) };
+                    format!("  {}: {}", from, m["text"].as_str().unwrap_or("").lines().next().unwrap_or(""))
+                })
+                .collect();
+            if !msgs.is_empty() {
+                out.push(String::new());
+                out.push("Board, newest last:".into());
+                out.extend(msgs);
+            }
+            Ok(out.join("\n"))
+        }
+        _ => Err("Try: githost help".into()),
+    }
+}
+
 /// The shared scratchpad, kept as plain files in the folder so that coding agents (Codex, Claude
 /// Code and the like) can read and write it as easily as people can in the window. Every message
 /// is a file of its own under .githost/board/, so two laptops posting at once never touch the same
@@ -265,31 +480,50 @@ others about a second later, and theirs appear here. Several people, each with t
 agent, are working in it at the same time. These rules keep that from going wrong. They are for
 agents and people alike.
 
-## Before you start
+## The `githost` command
 
-1. Read the newest messages in `.githost/board/` (one file per message) and every file in
-   `.githost/now/` (one per laptop: what it is working on and which files it is touching).
-2. Write what you are about to do in `.githost/now/<this laptop's name>.md` (use the output of
-   `hostname`), replacing what was there. Keep it short:
+Run it in a terminal anywhere inside this folder.
 
-   ```
-   Doing: login form validation
-   Files: src/auth/login.ts, src/auth/login.test.ts
-   ```
+    githost status                         who has claimed what, clashes, newest board messages
+    githost who <file>                     who has a file, and who is on it right now
+    githost claim <file>... -m "doing X"   take files or folders; refused if someone has them
+    githost release [<file>...]            give them back (all of yours when none is named)
+    githost say "message"                  post on the board for everyone
 
-   Empty the file when you are done.
+Set `GITHOST_AGENT` to your name (Claude, Codex, ...) so the others see whose agent is talking.
+If `githost` is not found, the same goes through the app on this laptop:
+
+    curl -s -X POST -H "X-FS: 1" http://127.0.0.1:47800/api/cli \
+      -d '{"cwd":"<this folder>","args":["claim","src/login.ts","-m","login form"],"agent":"Claude"}'
+
+## Before you change anything
+
+1. `githost status`. Read what is claimed and the last board messages.
+2. `githost claim` every file you are going to change, with `-m` saying what you are doing. Claim
+   a folder to take everything in it. If it is refused, someone has the file: do not change it.
+   Work on something else, or ask them with `githost say`.
+
+A claim is enforced: a change to a file someone else has claimed is held on the laptop that made
+it and reaches nobody until the claim is released (and is put aside if it clashes with what the
+claimer does meanwhile). So an unclaimed edit to a claimed file is wasted work.
 
 ## While you work
 
-- Do not edit a file that another laptop lists under `Files:` in `.githost/now/`. If you need a
-  change there, ask on the board and work on something else until they answer.
-- Keep edits small and save whole, working files. Everyone else gets every save at once, so a
+- Keep edits small and save whole, working files. Everyone gets every save at once, so a
   half-finished file breaks their build too.
-- Two saves of one file at the same moment leave a copy beside it named like
-  `name (Laptop's copy).ext`. If you see one, merge what it has into the real file, delete the
-  copy, and say so on the board.
-- A file may change under you at any time. Read a file again right before you edit it; never write
+- A file may change under you at any time. Read it again right before you edit it; never write
   back a version you read a while ago.
+- Two people changing different lines of one file at the same moment are merged by Githost. The
+  same lines are a clash: `githost status` lists it, and a copy named like
+  `name (Laptop's copy).ext` sits beside the file. Merge the copy into the file, delete the copy,
+  and say so on the board.
+- New files nobody has claimed are fine to create; claim them if you will keep working on them.
+
+## When you are done
+
+1. `githost release`.
+2. `githost say` what you changed, in which files, and anything others must now do differently
+   (an interface, a schema, a shared type, a dependency).
 
 ## Git: leave it to Githost
 
@@ -307,18 +541,15 @@ Commit in its window. So:
 - Build output, dependencies and caches (`target/`, `node_modules/`, `dist/`, `.venv/`, ...) must
   be in `.gitignore`: what is ignored stays on each laptop. Add the line before you first build.
 - Each laptop builds and runs tests for itself. A test may fail because someone else is midway
-  through a change; check the board before fixing what is not yours.
+  through a change; check `githost status` before fixing what is not yours.
 - Never put passwords, keys or tokens in any file here, the board included.
 
-## The board
+## Without the command
 
-To say something to everyone, create a new file in `.githost/board/` with a name nobody else will
-pick, for example `$(date +%s)-$(hostname)-$RANDOM.md`, and write the message in it (Markdown).
-Never edit or delete a message, your own or anyone else's: write a new one.
-
-Post when you start and finish a piece of work, when you need a file someone else has, when you
-change something others depend on (an interface, a schema, a shared type, a dependency), and when
-you are stuck. Say which files. Keep it to a few lines.
+Everything above is plain files under `.githost/`: one file per board message in
+`.githost/board/` (create a new one to post; never edit or delete one), and one file per laptop in
+`.githost/now/` holding `Doing:`, `Files:` (comma separated) and `Agent:` lines, which is what a
+claim is.
 "#;
 
 fn board(f: &Folder) -> Value {
@@ -351,7 +582,11 @@ fn board(f: &Folder) -> Value {
         }
     };
     let total = found.iter().filter(|x| x.3).count();
-    let mut item = |(at, p, by, _, hash): &(u64, String, String, bool, String)| json!({"at": at, "path": p, "who": a.name_of(by), "mine": *by == me, "text": read(p, hash)});
+    let mut item = |(at, p, by, _, hash): &(u64, String, String, bool, String)| {
+        // A message posted through the command by an agent has the agent's name after a ~ in its file name.
+        let agent = p.rsplit('/').next().and_then(|n| n.strip_suffix(".md")).and_then(|n| n.rsplit_once('~')).map_or("", |(_, a)| a);
+        json!({"at": at, "path": p, "who": a.name_of(by), "mine": *by == me, "agent": agent, "text": read(p, hash)})
+    };
     let messages: Vec<Value> =
         found.iter().filter(|x| x.3).skip(total.saturating_sub(200)).map(&mut item).filter(|m| m["text"] != "").collect();
     let now: Vec<Value> = found.iter().filter(|x| !x.3).map(&mut item).filter(|m| m["text"] != "").collect();
@@ -544,7 +779,7 @@ fn tree(f: &Folder, seen: &str) -> Value {
         .filter(|(p, e)| !e.deleted && !p.starts_with(".githost/") && p.as_str() != ".githost")
         .map(|(p, e)| {
             let at = if e.at > 0 { (e.at as i64 - clock.get(&e.by).copied().unwrap_or(0)).max(0) } else { e.mtime };
-            json!({"p": p, "d": e.hash == "dir", "l": e.hash.strip_prefix("link:"), "s": e.size, "by": a.name_of(&e.by), "at": at})
+            json!({"p": p, "d": e.hash == "dir", "l": e.hash.strip_prefix("link:"), "s": e.size, "by": a.name_of(&e.by), "at": at, "ag": e.agent})
         })
         .collect();
     json!({"seq": ix.seq, "entries": entries})

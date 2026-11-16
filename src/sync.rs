@@ -226,7 +226,7 @@ fn try_merge(f: &Folder, ix: &mut crate::store::Index, path: &str, full: &Path, 
         }
         f.stash(&hash, &text);
     }
-    f.note_kept("merged", path, &re.by, &l.hash, &l.by);
+    f.note_full("merged", path, &re.by, &l.hash, &l.by, &re.agent);
     true
 }
 
@@ -311,6 +311,10 @@ pub fn scan(f: &Folder) {
         st.unportable = items.iter().filter(|i| !windows_ok(&i.path)).take(20).map(|i| i.path.clone()).collect();
     }
     let me = app().me();
+    let claims = read_claims(f);
+    f.st.lk().claims = claims.clone();
+    let theirs = |path: &str| if path.starts_with(".githost/") { None } else { crate::store::owner(&claims, path).filter(|c| c.by != me) };
+    let mut held: std::collections::HashMap<String, String> = Default::default();
     // What looks changed, noted with the entry as it was; files are hashed outside the lock.
     let todo: Vec<_> = {
         let ix = f.idx.lk();
@@ -336,13 +340,25 @@ pub fn scan(f: &Folder) {
         }
         match ix.entries.get_mut(&i.path) {
             Some(e) if !e.deleted && e.hash == h => e.mtime = i.mtime,
+            // A file another laptop has claimed: the change is not entered, so it goes nowhere,
+            // and is entered like any other once the claim is released.
+            _ if i.hash.is_none() && theirs(&i.path).is_some() => {
+                held.insert(i.path.clone(), theirs(&i.path).map(|c| c.by.clone()).unwrap_or_default());
+                continue;
+            }
             _ => {
                 let is_dir = h == "dir";
                 ix.local_change(&me, &i.path, i.size, i.mtime, h, false);
                 // When it was saved is the file's own time, so a folder shared for the first time
                 // (or a file copied in) does not read as everything saved just now.
+                let agent = if is_dir {
+                    String::new()
+                } else {
+                    crate::store::owner(&claims, &i.path).filter(|c| c.by == me).map(|c| c.agent.clone()).unwrap_or_default()
+                };
                 if let Some(e) = ix.entries.get_mut(&i.path).filter(|_| !is_dir && i.mtime > 0) {
                     e.at = e.at.min(i.mtime as u64);
+                    e.agent = agent;
                 }
                 // Windows has no such mark, so there it stays as the others last said.
                 #[cfg(unix)]
@@ -382,6 +398,11 @@ pub fn scan(f: &Folder) {
     let before = std::mem::replace(&mut f.st.lk().missing, missing.iter().cloned().collect());
     // Deepest first, so a folder's contents are gone on the others before the folder is.
     for p in missing.iter().rev().filter(|p| before.contains(*p)) {
+        // Deleting a file someone else has claimed is held back like any other change to it.
+        if let Some(c) = theirs(p).filter(|_| ix.entries.get(p).is_some_and(|e| e.is_file())) {
+            held.insert(p.clone(), c.by.clone());
+            continue;
+        }
         if fs::symlink_metadata(folder_path(&f.root, p)).is_err() && !ignored_path(&rules, p) {
             let was_dir = ix.entries.get(p).is_some_and(|e| e.hash == "dir");
             ix.local_change(&me, p, 0, 0, String::new(), true);
@@ -391,6 +412,97 @@ pub fn scan(f: &Folder) {
         }
     }
     f.save(&mut ix);
+    drop(ix);
+    // Said on the board once, so the laptop that has the file knows a change is waiting.
+    let newly: Vec<(String, String)> = {
+        let mut st = f.st.lk();
+        let newly = held.iter().filter(|(p, _)| !st.held.contains_key(*p)).map(|(p, by)| (p.clone(), by.clone())).collect();
+        st.held = held;
+        newly
+    };
+    for (path, by) in newly {
+        let (a, name) = (app(), app().cfg().device_name.clone());
+        let text = format!(
+            "{} changed `{}`, which {} has claimed. The change is held on {}'s laptop and goes out when the claim is released.\n",
+            name,
+            path,
+            a.name_of(&by),
+            name
+        );
+        let dir = f.root.join(".githost/board");
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(dir.join(format!("{}-held-{}.md", now_ms(), hex(&random(3)))), text);
+    }
+}
+
+/// What each laptop has claimed, from the files under .githost/now/ as the index has them. A
+/// file is read again only when its content has changed.
+fn read_claims(f: &Folder) -> Vec<crate::store::Claim> {
+    let clock = f.st.lk().clock.clone();
+    let now: Vec<(String, Entry)> = {
+        let ix = f.idx.lk();
+        ix.entries
+            .range(".githost/now/".to_string()..)
+            .take_while(|(p, _)| p.starts_with(".githost/now/"))
+            .filter(|(_, e)| !e.deleted && e.is_file() && e.size < 64 * 1024)
+            .map(|(p, e)| (p.clone(), e.clone()))
+            .collect()
+    };
+    let mut cache = f.now_cache.lk();
+    cache.retain(|p, _| now.iter().any(|(q, _)| q == p));
+    now.iter()
+        .map(|(p, e)| {
+            if cache.get(p).is_none_or(|(h, _)| *h != e.hash) {
+                let text = fs::read_to_string(folder_path(&f.root, p)).unwrap_or_default();
+                // When it was claimed, by this laptop's clock, so the first to claim is the same everywhere.
+                let at = (e.at as i64 - clock.get(&e.by).copied().unwrap_or(0)).max(0) as u64;
+                cache.insert(p.clone(), (e.hash.clone(), crate::store::Claim::parse(&text, &e.by, at)));
+            }
+            cache[p].1.clone()
+        })
+        .filter(|c| !c.files.is_empty() || !c.doing.is_empty())
+        .collect()
+}
+
+/// Another laptop's version arrives for a file changed here but held back (the other has it
+/// claimed). The two are merged on disk when they touch different lines, still held; otherwise the
+/// change here is put aside, where it can be brought back, and the other's version comes in.
+/// True when it is all done; false when the other's version is still to be put in place.
+fn settle_held(
+    f: &Folder,
+    ix: &mut crate::store::Index,
+    path: &str,
+    full: &Path,
+    l: Option<&Entry>,
+    re: &Entry,
+    theirs: Option<&PathBuf>,
+) -> bool {
+    if !full.is_file() {
+        return false;
+    }
+    if let (Some(_), Some(theirs), Some(base)) =
+        (l.filter(|e| !e.deleted && e.is_file()), theirs.filter(|_| !re.deleted), l.and_then(|e| f.base(&e.hash)))
+    {
+        let out =
+            crate::quiet("git").arg("merge-file").arg("-p").arg(full).arg(base).arg(theirs).stdin(std::process::Stdio::null()).output();
+        if let Some(text) = out.ok().filter(|o| o.status.code() == Some(0)).map(|o| o.stdout) {
+            let tmp = f.root.join(SCRATCH).join(format!("{}.held", hex(&random(8))));
+            if fs::write(&tmp, &text).is_ok() && fs::rename(&tmp, full).is_ok() {
+                // Entered with no time, so the file still reads as changed here (and held).
+                ix.take_remote(path, re, 0);
+                f.note_full("got", path, &re.by, "", "", &re.agent);
+                return true;
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    if let Ok(h) = hash_file(full) {
+        if f.keep(full, &h) {
+            f.stamp_kept(&h);
+            f.note_full("held", path, &re.by, &h, &app().me(), &re.agent);
+        }
+    }
+    false
 }
 
 pub fn sign(f: &Folder, target: &str) -> Vec<(&'static str, String)> {
@@ -638,9 +750,13 @@ fn step(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<(), String> {
     };
     let mut ix = f.idx.lk();
     let busy = "changed here too; looking again";
-    if ix.entries.get(path).map(|e| e.seq) != l.as_ref().map(|e| e.seq)
-        || (matches!(act, Act::Delete | Act::Fetch(_)) && !unchanged_here(&f.root, &full, l.as_ref()))
-    {
+    let changed_here = matches!(act, Act::Delete | Act::Fetch(_)) && !unchanged_here(&f.root, &full, l.as_ref());
+    let held = changed_here && ix.entries.get(path).map(|e| e.seq) == l.as_ref().map(|e| e.seq) && f.st.lk().held.contains_key(path);
+    if held && settle_held(f, &mut ix, path, &full, l.as_ref(), re, tmp.as_ref()) {
+        let _ = tmp.map(fs::remove_file);
+        return Ok(());
+    }
+    if ix.entries.get(path).map(|e| e.seq) != l.as_ref().map(|e| e.seq) || (changed_here && !held) {
         let _ = tmp.map(fs::remove_file);
         return Err(busy.into());
     }
@@ -651,7 +767,7 @@ fn step(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<(), String> {
             Ok(kept) => {
                 ix.take_remote(path, re, 0);
                 if let Some(l) = l.as_ref().filter(|e| e.hash != "dir") {
-                    f.note_kept("deleted", path, &re.by, if kept { &l.hash } else { "" }, &l.by);
+                    f.note_full("deleted", path, &re.by, if kept { &l.hash } else { "" }, &l.by, &re.agent);
                 }
             }
             // A folder that still has things in it here: they are newer than the deletion, so it is
@@ -667,6 +783,9 @@ fn step(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<(), String> {
             // The version here that this one replaces is put aside, never lost: a save from a
             // program that still showed the old text replaces someone's work without any clash.
             let me = app().me();
+            if held {
+                conflict = false; // what was here is already put aside
+            }
             if let (true, Some(l), Some(theirs)) = (conflict, l.as_ref().filter(|e| !e.deleted && e.is_file()), tmp.as_ref()) {
                 // Changed apart: when the two touched different lines, both changes are kept in one file.
                 if try_merge(f, &mut ix, path, &full, l, re, theirs) {
@@ -741,7 +860,7 @@ fn step(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<(), String> {
             }
             if re.is_file() {
                 let (hash, over) = old.filter(|_| kept).map_or(("", ""), |o| (o.hash.as_str(), o.by.as_str()));
-                f.note_kept(if conflict { "conflict" } else { "got" }, path, &re.by, hash, over);
+                f.note_full(if conflict { "conflict" } else { "got" }, path, &re.by, hash, over, &re.agent);
             }
         }
         Act::Nothing => {}

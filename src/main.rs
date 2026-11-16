@@ -170,9 +170,64 @@ fn data_dir() -> PathBuf {
     new
 }
 
+const COMMANDS: &[&str] = &["claim", "release", "say", "status", "who", "help", "--help", "-h"];
+const HELP: &str = "githost: work in a folder shared with Githost without stepping on the others
+
+  githost status                 who has claimed what, clashes, and the newest board messages
+  githost who <file>             who has a file, and who is working on it now
+  githost claim <file>... [-m \"what you are doing\"]
+                                 take files (or folders) for yourself; refused if someone has them
+  githost release [<file>...]    give them back (all of yours when none is named)
+  githost say \"message\"         post on the board for everyone
+
+Run it inside the shared folder. Set GITHOST_AGENT to the agent's name (Claude, Codex, ...) so the
+others see whose agent it is, and GITHOST_PORT when Githost is not on its usual port.";
+
+/// The `githost` command: passes what was typed to the app running on this laptop and prints
+/// what it answers. Exits 0 when it went through, 1 when it was refused, 2 when Githost is not running.
+fn command(args: &[String]) -> ! {
+    // A Windows program without a console of its own writes to the one it was started from.
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn AttachConsole(pid: u32) -> i32;
+        }
+        unsafe { AttachConsole(u32::MAX) };
+    }
+    if matches!(args[0].as_str(), "help" | "--help" | "-h") {
+        println!("{}", HELP);
+        std::process::exit(0);
+    }
+    let port = std::env::var("GITHOST_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(PORT);
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    // Whose agent is typing: said outright, or told from what the agent's own program sets.
+    let agent = env("GITHOST_AGENT")
+        .or_else(|| env("CLAUDECODE").map(|_| "Claude".to_string()))
+        .or_else(|| env("CODEX_SANDBOX").or_else(|| env("CODEX_HOME")).map(|_| "Codex".to_string()))
+        .unwrap_or_default();
+    let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+    match net::post_local(port, "/api/cli", &serde_json::json!({"cwd": cwd, "args": args, "agent": agent})) {
+        Ok(v) => {
+            let text = v["message"].as_str().or(v["error"].as_str()).unwrap_or("");
+            match v["ok"] == true {
+                true => println!("{}", text),
+                false => eprintln!("{}", text),
+            }
+            std::process::exit(if v["ok"] == true { 0 } else { 1 })
+        }
+        Err(_) => {
+            eprintln!("Githost is not running on this laptop (nothing answers on port {}). Start it, then try again.", port);
+            std::process::exit(2)
+        }
+    }
+}
+
 fn main() {
     // --data DIR, --port N, --disc N, --disc-send N,N (to run two on one laptop), --no-window
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| COMMANDS.contains(&a.as_str())) {
+        command(&args[1..]);
+    }
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let data = arg("--data").map(PathBuf::from).unwrap_or_else(data_dir);
     let port = arg("--port").and_then(|p| p.parse().ok()).unwrap_or(PORT);
@@ -196,8 +251,12 @@ fn main() {
         }
         return;
     };
+    let usual_place = arg("--data").is_none();
     store::init(data, port, disc, disc_send);
     setup::start();
+    if usual_place {
+        setup::install_command();
+    }
     let a = store::app();
     log!("Githost {} as {} on port {}", env!("CARGO_PKG_VERSION"), a.cfg().device_name, port);
     let folders = a.cfg().folders.clone();

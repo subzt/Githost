@@ -283,6 +283,32 @@ pub fn set_autostart_now(on: bool) -> Result<(), String> {
     r
 }
 
+/// Makes `githost` something that can be typed in a terminal, which is how coding agents use
+/// it: a link in ~/.local/bin on Linux and macOS, a one-line .cmd where Windows already looks.
+pub fn install_command() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    #[cfg(unix)]
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let (dir, link) = (home.join(".local/bin"), home.join(".local/bin/githost"));
+        if std::fs::read_link(&link).ok().as_ref() != Some(&exe) && std::fs::create_dir_all(&dir).is_ok() {
+            // Only ever a link of this app's own making is replaced.
+            if std::fs::symlink_metadata(&link).map_or(true, |m| m.file_type().is_symlink()) {
+                let _ = std::fs::remove_file(&link);
+                let _ = std::os::unix::fs::symlink(&exe, &link);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(dir) =
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Microsoft").join("WindowsApps")).filter(|d| d.is_dir())
+    {
+        let text = format!("@\"{}\" %*\r\n", exe.display());
+        if std::fs::read_to_string(dir.join("githost.cmd")).ok().as_deref() != Some(text.as_str()) {
+            let _ = std::fs::write(dir.join("githost.cmd"), text);
+        }
+    }
+}
+
 pub fn state() -> Value {
     let mut v = STATUS.lk().clone().unwrap_or(json!({"checking": true}));
 

@@ -164,6 +164,50 @@ try:
         got = t.get("code.txt", b"").decode()
         check("settling it leaves one file with the choice, on both, and no copy", la[9] in got and lb[9] in got and lb[1] in got and not any(k.startswith("code (") for k in t) and get(PA, "/api/state")["folders"][0]["clashes"] == [c for c in get(PA, "/api/state")["folders"][0]["clashes"] if c["path"] != "code.txt"], str(sorted(t)))
 
+    # The githost command, as a coding agent uses it: claim, be refused, be held back, release.
+    def cli(port, cwd, *args, agent=""):
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CODEX_SANDBOX", "CODEX_HOME")}
+        env.update(GITHOST_PORT=str(port), GITHOST_AGENT=agent)
+        r = subprocess.run([BIN, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
+        return r.returncode, (r.stdout + r.stderr).strip()
+
+    def wait_for(test, secs=20):
+        for _ in range(secs * 4):
+            if test():
+                return True
+            time.sleep(0.25)
+        return False
+
+    read = lambda d: open(os.path.join(d, "code.txt"), encoding="utf-8").read()
+    rc, out = cli(PA, A, "claim", "code.txt", "-m", "refactoring", agent="Claude")
+    check("an agent claims a file", rc == 0 and "code.txt" in out, out)
+    wait_for(lambda: any(not c["mine"] for c in get(PB, "/api/state")["folders"][0]["claims"]))
+    rc, out = cli(PB, B, "claim", "code.txt", "-m", "me too", agent="Codex")
+    check("a second agent's claim on it is refused, and says who has it", rc == 1 and "Alpha's Claude" in out and "refactoring" in out, f"{rc} {out}")
+    rc, out = cli(PB, B, "who", "code.txt")
+    check("who has a file can be asked", rc == 0 and "claimed by Alpha's Claude" in out, out)
+    before = read(A)
+    write(os.path.join(B, "code.txt"), before.replace("line 5\n", "BETA ignored the claim on line 5\n"))
+    held = wait_for(lambda: [h["path"] for h in get(PB, "/api/state")["folders"][0]["held"]] == ["code.txt"])
+    time.sleep(4)
+    check("a change to a file someone else claimed is held back, not sent", held and read(A) == before, str(get(PB, "/api/state")["folders"][0]["held"]))
+    check("and the claimer is told on the board", wait_for(lambda: any("which Alpha has claimed" in m["text"] for m in get(PA, f"/api/board?f={fid}")["messages"])))
+    write(os.path.join(A, "code.txt"), before.replace("line 15\n", "ALPHA's claimed work on line 15\n"))
+    got = wait_for(lambda: "ALPHA's claimed work" in read(B))
+    check("the claimer's work still arrives, merged with the change held there", got and "BETA ignored the claim" in read(B) and "BETA ignored" not in read(A), read(B)[:200])
+    rc, out = cli(PA, A, "release")
+    check("releasing", rc == 0 and "nothing" in out, out)
+    both = wait_for(lambda: "BETA ignored the claim" in read(A) and "ALPHA's claimed work" in read(A), 30)
+    check("after the release the held change goes out, and both have both", both and settle() is not None, read(A)[:300])
+    ev = get(PB, f"/api/history?f={fid}&path=code.txt")["events"]
+    check("a change made under an agent's claim carries the agent's name", any(e["who"] == "Alpha" and e["agent"] == "Claude" for e in ev), str([(e["who"], e["agent"], e["kind"]) for e in ev][:6]))
+    rc, out = cli(PA, A, "say", "refactor done, code.txt is free", agent="Claude")
+    wait_for(lambda: any(m["agent"] == "Claude" and "refactor done" in m["text"] for m in get(PB, f"/api/board?f={fid}")["messages"]))
+    rc2, st = cli(PB, B, "status")
+    check("say and status", rc == 0 and rc2 == 0 and "refactor done" in st and "Nothing is claimed" in st, st)
+    rc, out = cli(PA, TMP, "status")
+    check("outside a shared folder the command says so", rc == 1 and "not inside" in out, out)
+
     # A save from a program still showing old text: no clash for the sync, but Alpha's work is replaced.
     write(os.path.join(A, "notes.txt"), "ALPHA's careful work\n")
     settle()

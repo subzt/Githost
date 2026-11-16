@@ -308,6 +308,8 @@ const av = (n, cls = '') => `<span class="av ${cls}" style="--h:${hue(n)}" title
 const hd = n => { const h = S?.handles?.[n]; return h && h !== n ? h : ''; };
 const label = n => hd(n) ? `${n} (${hd(n)})` : n;
 const who = n => n === S.device.name ? 'You' : label(n);
+// "Ravi's Claude": a change or message made by someone's coding agent.
+const agentOf = (name, agent, mine) => agent ? `${mine ? 'Your' : esc(label(name)) + "'s"} ${esc(agent)}` : esc(mine ? 'You' : label(name));
 // Lines added and removed, in green and red, with five squares for the share of each (as GitHub does).
 const nums = (a, r) => `<span class="plus">+${(a || 0).toLocaleString()}</span> <span class="minus">−${(r || 0).toLocaleString()}</span>`;
 const blocks = (a, r) => { const t = a + r, g = t ? Math.round(5 * a / t) : 0; return `<span class="blocks">${[0, 1, 2, 3, 4].map(i => `<i class="${!t ? '' : i < g ? 'g' : 'r'}"></i>`).join('')}</span>`; };
@@ -387,7 +389,8 @@ function render() {
   if (f.skipped?.length) warn.push(`${plural(f.skipped.length, 'file')} from the others cannot be kept on this system under ${f.skipped.length > 1 ? 'their names' : 'its name'} (${f.skipped.slice(0, 3).map(base).join(', ')}${f.skipped.length > 3 ? '…' : ''}). Rename ${f.skipped.length > 1 ? 'them' : 'it'} on the laptop ${f.skipped.length > 1 ? 'they come' : 'it comes'} from.`);
   if (f.unportable?.length) warn.push(`Windows laptops cannot take ${f.unportable.length > 1 ? 'these names' : 'this name'}: ${f.unportable.slice(0, 3).map(base).join(', ')}${f.unportable.length > 3 ? '…' : ''}. Avoid < > : " | ? * and names ending in a dot.`);
   const clashHtml = (f.clashes || []).map(c => `<div class="notice clash"><span>⚠</span><span><b>${esc(base(c.path))}</b> was changed on the same lines by ${esc(who(c.file_by))} and ${esc(who(c.copy_by))}. Both versions are kept.</span><button class="btn" data-clash="${esc(c.copy)}">Settle it</button></div>`).join('');
-  put($('#warn'), clashHtml + warn.map(w => `<div class="notice"><span>⚠</span><span>${esc(w)}</span></div>`).join(''));
+  const heldHtml = (f.held || []).map(h => `<div class="notice"><span>⏸</span><span>Your change to <b>${esc(base(h.path))}</b> is not shared: ${esc(label(h.by))} has claimed that file. It goes out when they release it. Ask on the board if you need it sooner.</span><button class="btn ghost" data-tab="board">Board</button></div>`).join('');
+  put($('#warn'), clashHtml + heldHtml + warn.map(w => `<div class="notice"><span>⚠</span><span>${esc(w)}</span></div>`).join(''));
   renderSetup(); renderWorking(f); renderCode(f); renderNow(); renderLine(f); renderBoard(f);
 }
 
@@ -403,7 +406,7 @@ function renderBoard(f) {
     const both = claims.filter(o => o.who !== n.who).flatMap(o => o.files.filter(x => n.files.includes(x)).map(x => `${base(x)} (${label(o.who)} too)`));
     return `<div class="nowc ${both.length ? 'clash' : ''}"><div class="h">${av(n.who, 'sm')}<span class="ell">${esc(n.mine ? 'You' : label(n.who))}</span><span class="w">${ago(n.at)}</span></div><pre>${esc(n.text)}</pre>${both.length ? `<div class="cl">Same file: ${esc(both.join(', '))}</div>` : ''}</div>`;
   }).join('');
-  const msgs = Bd.messages.map(m => `<div class="msg">${av(m.who, 'lg')}<div class="b"><div class="h"><b>${esc(m.mine ? 'You' : label(m.who))}</b>${ago(m.at)}</div><div class="md">${md(m.text, '', true)}</div></div></div>`).join('')
+  const msgs = Bd.messages.map(m => `<div class="msg">${av(m.who, 'lg')}<div class="b"><div class="h"><b>${agentOf(m.who, m.agent, m.mine)}</b>${ago(m.at)}</div><div class="md">${md(m.text, '', true)}</div></div></div>`).join('')
     || '<div class="none" style="padding:18px 0">Nothing yet. Say what you are about to work on, so nobody else starts the same thing.</div>';
   const mine = Bd.now.find(n => n.mine)?.text || '';
   if (el.dataset.f !== f.id) {
@@ -512,7 +515,7 @@ function renderCode(f) {
     let k = kids.get(name);
     if (!k) kids.set(name, k = { name, dir: false, at: 0, by: '', size: 0, n: 0 });
     if (i >= 0 || e.d) k.dir = true;
-    if (!e.d) { k.n++; k.size += e.s; if (e.at >= k.at) { k.at = e.at; k.by = e.by; k.last = e.p; } }
+    if (!e.d) { k.n++; k.size += e.s; if (e.at >= k.at) { k.at = e.at; k.by = e.by; k.last = e.p; k.ag = e.ag; } }
   }
   const list = [...kids.values()].sort((a, b) => b.dir - a.dir || a.name.localeCompare(b.name, undefined, { numeric: true }));
   const newest = list.filter(k => k.at).sort((a, b) => b.at - a.at)[0], c0 = L?.commits?.[0];
@@ -522,9 +525,10 @@ function renderCode(f) {
   const rows = list.map(k => {
     const path = pre + k.name, under = path + '/';
     const st = k.dir ? ([...changed.keys()].some(p => p.startsWith(under)) ? 'M' : '') : changed.get(path);
+    const cl = (f.claims || []).find(c => !c.mine && c.files.some(x => { x = x.replace(/\/$/, ''); return path === x || path.startsWith(x + '/'); }));
     const on = k.dir ? [...live].filter(([p]) => p.startsWith(under)).flatMap(([, s]) => [...s]) : [...(live.get(path) || [])];
     return `<div class="frow ${k.dir ? 'd' : ''}" ${k.dir ? 'data-go' : 'data-view'}="${esc(path)}"><span class="nm">${k.dir ? ICON.dir : ICON.file}<span class="ell">${esc(k.name)}</span>${st ? `<span class="st ${st}" title="${{ M: 'Changed since the last commit', A: 'New since the last commit', D: 'Deleted' }[st]}">${st}</span>` : ''}</span>
-      <span class="by">${on.length ? `<span class="live"></span><span class="ell" style="color:var(--ok)">${esc(names([...new Set(on)].map(who)))} working on ${k.dir ? 'files here' : 'it'}</span>` : k.at ? `${av(k.by, 'sm')}<span class="ell">${esc(who(k.by))}${k.dir ? ` · ${plural(k.n, 'file')}` : ''}</span>` : `<span class="dim">${k.dir ? 'empty' : ''}</span>`}</span>
+      <span class="by">${cl ? `<span title="${esc(cl.doing)}">🔒</span><span class="ell" style="color:#8a5a12">Claimed by ${agentOf(cl.who, cl.agent, false)}</span>` : on.length ? `<span class="live"></span><span class="ell" style="color:var(--ok)">${esc(names([...new Set(on)].map(who)))} working on ${k.dir ? 'files here' : 'it'}</span>` : k.at ? `${av(k.by, 'sm')}<span class="ell">${esc(who(k.by))}${k.ag && !k.dir ? ` · ${esc(k.ag)}` : ''}${k.dir ? ` · ${plural(k.n, 'file')}` : ''}</span>` : `<span class="dim">${k.dir ? 'empty' : ''}</span>`}</span>
       <span class="wh">${k.at ? ago(k.at) : ''}</span></div>`;
   }).join('');
   const rd = list.find(k => !k.dir && /^readme(\.(md|markdown|txt))?$/i.test(k.name));
@@ -801,7 +805,7 @@ async function clashSheet(copy) {
   });
 }
 // Who did what to which file, newest first; a version that was replaced or deleted comes back with one button.
-const said = e => e.kind === 'merged' ? 'and this laptop both changed (merged into one)' : e.kind === 'resolved' ? 'settled the clash in' : e.kind === 'deleted' ? 'deleted' : e.kind === 'conflict' ? 'saved at the same moment as this laptop (both copies kept)' : e.kind === 'restored' ? 'brought back an older version of' : 'saved';
+const said = e => e.kind === 'held' ? 'changed the file they had claimed; the change made here meanwhile was put aside:' : e.kind === 'merged' ? 'and this laptop both changed (merged into one)' : e.kind === 'resolved' ? 'settled the clash in' : e.kind === 'deleted' ? 'deleted' : e.kind === 'conflict' ? 'saved at the same moment as this laptop (both copies kept)' : e.kind === 'restored' ? 'brought back an older version of' : 'saved';
 async function historySheet(path) {
   const f = folder(); if (!f) return;
   sheet(`<h3>${path ? 'History of ' + esc(base(path)) : 'History of ' + esc(f.name)}</h3>
@@ -814,7 +818,7 @@ async function historySheet(path) {
     const draw = () => {
       const q = ($('#hq', sh)?.value || '').toLowerCase();
       const list = events.filter(e => !q || e.path.toLowerCase().includes(q) || e.who.toLowerCase().includes(q) || label(e.who).toLowerCase().includes(q));
-      $('#hl', sh).innerHTML = list.map(e => `<div class="hrow">${av(e.who, 'sm')}<div class="t"><div class="ell"><b style="font-weight:600">${esc(e.mine ? 'You' : label(e.who))}</b> ${said(e)} ${path ? '' : `<button class="link" data-hist="${esc(e.path)}">${esc(base(e.path))}</button>`}</div>
+      $('#hl', sh).innerHTML = list.map(e => `<div class="hrow">${av(e.who, 'sm')}<div class="t"><div class="ell"><b style="font-weight:600">${agentOf(e.who, e.agent, e.mine)}</b> ${said(e)} ${path ? '' : `<button class="link" data-hist="${esc(e.path)}">${esc(base(e.path))}</button>`}</div>
         ${path ? '' : `<div class="sub mono ell">${esc(e.path)}</div>`}${e.over ? `<div class="sub">in place of ${e.over_mine ? 'your' : esc(label(e.over)) + "'s"} version</div>` : ''}</div>
         ${e.kept ? `<button class="btn ghost" data-restore="${e.kept}" data-path="${esc(e.path)}">Bring back the version before</button>` : ''}<span class="w">${new Date(e.at).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</span></div>`).join('')
         || `<div class="none">${events.length ? 'Nothing matches.' : 'Nothing has changed yet.'}</div>`;
