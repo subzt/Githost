@@ -8,7 +8,7 @@ saving the same file at the same moment loses nothing, that a version saved over
 other can be brought back, that an open file (its lock file) shows as being worked on, that a
 save-by-rename sends no deletion, and that the history survives a restart. Exits 1 on any failure.
 """
-import json, os, random, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import json, os, random, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
 BIN = os.path.abspath(sys.argv[1])
 ROUNDS = int(sys.argv[2]) if len(sys.argv) > 2 else 8
@@ -89,6 +89,14 @@ def check(what, ok, detail=""):
 
 
 try:
+    # The window's script must at least parse (checked with node, where there is one).
+    node = shutil.which("node")
+    if node:
+        page = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "ui.html"), encoding="utf-8").read()
+        js = os.path.join(TMP, "ui.js")
+        write(js, page[page.index("<script>") + 8 : page.rindex("</script>")])
+        r = subprocess.run([node, "--check", js], capture_output=True, text=True)
+        check("the window's script parses", r.returncode == 0, r.stderr[-400:])
     os.makedirs(A), os.makedirs(B)
     start("a", PA), start("b", PB)
     time.sleep(2.5)
@@ -118,6 +126,43 @@ try:
             t = {**tree(A), **tree(B)}
         lost += [(r, w) for w, c in (("Alpha", ca), ("Beta", cb)) if c.encode() not in set(t.values())]
     check(f"{ROUNDS} rounds of both saving one file at once: same on both, nothing lost", not lost and not any("converge" in f for f in failures), str(lost))
+
+    # Two people change different lines of one file at the same moment: one file with both changes.
+    lines = [f"line {i}\n" for i in range(1, 21)]
+    write(os.path.join(A, "code.txt"), "".join(lines))
+    settle()
+    time.sleep(1.5)
+    la, lb = list(lines), list(lines)
+    la[2], lb[16] = "ALPHA changed line 3\n", "BETA changed line 17\n"
+    ta = threading.Thread(target=write, args=(os.path.join(A, "code.txt"), "".join(la)))
+    tb = threading.Thread(target=write, args=(os.path.join(B, "code.txt"), "".join(lb)))
+    ta.start(), tb.start(), ta.join(), tb.join()
+    t = settle() or {}
+    both = list(lines)
+    both[2], both[16] = la[2], lb[16]
+    check("edits to different lines of one file are merged into one", t.get("code.txt") == "".join(both).encode() and not any(k.startswith("code (") for k in t), str(sorted(t)))
+
+    # The same line changed by both is a real clash: a copy is kept, and the window settles it part by part.
+    time.sleep(1.5)
+    la, lb = list(both), list(both)
+    la[9], lb[9], lb[1] = "ALPHA's line 10\n", "BETA's line 10\n", "BETA also changed line 2\n"
+    ta = threading.Thread(target=write, args=(os.path.join(A, "code.txt"), "".join(la)))
+    tb = threading.Thread(target=write, args=(os.path.join(B, "code.txt"), "".join(lb)))
+    ta.start(), tb.start(), ta.join(), tb.join()
+    t = settle() or {}
+    time.sleep(2)
+    ca = [c for c in get(PA, "/api/state")["folders"][0]["clashes"] if c["path"] == "code.txt"]
+    cb = [c for c in get(PB, "/api/state")["folders"][0]["clashes"] if c["path"] == "code.txt"]
+    check("the same line changed by both is shown as a clash on both laptops", len(ca) == 1 and ca == cb and any(k.startswith("code (") for k in t), f"{ca} {cb}")
+    if ca:
+        d = get(PB, "/api/clash?f=" + fid + "&copy=" + urllib.parse.quote(ca[0]["copy"]))
+        parts = [x for x in d["sections"] if "same" not in x]
+        check("only the line both changed needs choosing", len(parts) == 1 and {parts[0]["file"], parts[0]["copy"]} == {la[9], lb[9]}, str(parts))
+        text = "".join(x["same"] if "same" in x else x["file"] + x["copy"] for x in d["sections"])
+        post(PB, "/api/clash/resolve", {"f": fid, "copy": ca[0]["copy"], "text": text})
+        t = settle() or {}
+        got = t.get("code.txt", b"").decode()
+        check("settling it leaves one file with the choice, on both, and no copy", la[9] in got and lb[9] in got and lb[1] in got and not any(k.startswith("code (") for k in t) and get(PA, "/api/state")["folders"][0]["clashes"] == [c for c in get(PA, "/api/state")["folders"][0]["clashes"] if c["path"] != "code.txt"], str(sorted(t)))
 
     # A save from a program still showing old text: no clash for the sync, but Alpha's work is replaced.
     write(os.path.join(A, "notes.txt"), "ALPHA's careful work\n")

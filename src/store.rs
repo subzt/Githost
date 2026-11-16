@@ -79,7 +79,23 @@ pub struct Entry {
     /// The file may be run (a script), where the system has such a mark.
     #[serde(default)]
     pub exec: bool,
+    /// The versions this one came from, newest first (their hashes, a dozen at most). Two versions
+    /// changed apart are merged from the newest one both have in their line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anc: Vec<String>,
+    /// For a copy kept beside a file after a clash: the file it is the other version of.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub of: String,
 }
+
+/// The newest version that both of these came from, if their lines still show one.
+pub fn ancestor(a: &Entry, b: &Entry) -> Option<String> {
+    let theirs: Vec<&String> = std::iter::once(&b.hash).chain(&b.anc).collect();
+    std::iter::once(&a.hash).chain(&a.anc).find(|h| theirs.contains(h)).cloned()
+}
+
+/// Text files up to this size have each version kept for merging.
+pub const MERGE_MAX: u64 = 1 << 20;
 
 impl Entry {
     /// A folder is kept as an entry whose hash is "dir", a symbolic link as "link:" and where it points.
@@ -145,6 +161,13 @@ impl Index {
     pub fn local_change(&mut self, me: &str, path: &str, size: u64, mtime: i64, hash: String, deleted: bool) {
         self.seq += 1;
         let e = self.entries.entry(path.to_string()).or_default();
+        if !e.deleted && !e.hash.is_empty() && e.is_file() && e.hash != hash {
+            e.anc.insert(0, e.hash.clone());
+            e.anc.truncate(12);
+        }
+        if deleted {
+            e.of.clear();
+        }
         *e.vv.entry(me.to_string()).or_insert(0) += 1;
         (e.size, e.mtime, e.hash, e.deleted, e.seq, e.by, e.at) = (size, mtime, hash, deleted, self.seq, me.to_string(), now_ms());
         self.dirty = true;
@@ -247,6 +270,9 @@ pub struct Folder {
     hist_file: PathBuf,
     /// Where versions replaced or deleted by another laptop are put aside, named by their hash.
     pub kept_dir: PathBuf,
+    /// Where each version of a text file this laptop has had is kept, named by its hash, so that
+    /// two people's edits can be merged from the version both started with.
+    pub base_dir: PathBuf,
 }
 
 impl Folder {
@@ -280,6 +306,37 @@ impl Folder {
     pub fn stamp_kept(&self, hash: &str) {
         if let Ok(f) = fs::File::options().write(true).open(self.kept_dir.join(hash)) {
             let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
+
+    /// Keeps a version's text for merging later (once; binary files and large ones are left out).
+    pub fn stash(&self, hash: &str, bytes: &[u8]) {
+        let to = self.base_dir.join(hash);
+        if bytes.len() as u64 <= MERGE_MAX
+            && !bytes[..bytes.len().min(8000)].contains(&0)
+            && !to.exists()
+            && fs::create_dir_all(&self.base_dir).is_ok()
+        {
+            let _ = fs::write(to, bytes);
+        }
+    }
+
+    pub fn base(&self, hash: &str) -> Option<PathBuf> {
+        let ok = !hash.is_empty() && hash.bytes().all(|c| c.is_ascii_hexdigit());
+        Some(self.base_dir.join(hash)).filter(|p| ok && p.is_file())
+    }
+
+    /// Drops kept texts that no file is at any more and that are older than two weeks.
+    pub fn prune_base(&self) {
+        let Ok(rd) = fs::read_dir(&self.base_dir) else { return };
+        let current: std::collections::HashSet<String> =
+            self.idx.lk().entries.values().filter(|e| !e.deleted).map(|e| e.hash.clone()).collect();
+        let now = now_ms();
+        for e in rd.flatten() {
+            let old = e.metadata().is_ok_and(|m| now.saturating_sub(crate::mtime(&m).max(0) as u64) > 14 * 24 * 3600 * 1000);
+            if old && !current.contains(&e.file_name().to_string_lossy().into_owned()) {
+                let _ = fs::remove_file(e.path());
+            }
         }
     }
 
@@ -416,6 +473,7 @@ impl App {
             board_cache: Default::default(),
             hist_file: dir.join(format!("{}.history.jsonl", fc.id)),
             kept_dir: dir.join(format!("{}.kept", fc.id)),
+            base_dir: dir.join(format!("{}.base", fc.id)),
             ix_file,
         });
         // The newest lines of the history, newest first; a history grown long is cut back to them.
@@ -498,6 +556,7 @@ impl App {
         let _ = fs::remove_file(dir.join(format!("{}.json", id)));
         let _ = fs::remove_file(dir.join(format!("{}.history.jsonl", id)));
         let _ = fs::remove_dir_all(dir.join(format!("{}.kept", id)));
+        let _ = fs::remove_dir_all(dir.join(format!("{}.base", id)));
     }
 
     /// A laptop's name by its id: this one's, or one seen before.

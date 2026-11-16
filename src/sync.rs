@@ -131,6 +131,7 @@ pub fn windows_ok(p: &str) -> bool {
 
 pub fn run(f: Arc<Folder>) {
     let mut rounds = 0u64;
+    stash_all(&f);
     while !f.gone() {
         let ok = crate::guarded(&f.name(), || {
             scan(&f);
@@ -144,11 +145,89 @@ pub fn run(f: Arc<Folder>) {
             if rounds % 600 == 5 {
                 prune_board(&f);
                 f.prune_kept();
+                f.prune_base();
             }
         });
         rounds += 1;
         std::thread::sleep(Duration::from_millis(if ok { 1000 } else { 5000 }));
     }
+}
+
+/// A file's hash; a small one is read whole and its text kept for merging.
+fn hash_stash(f: &Folder, full: &Path, size: u64) -> io::Result<String> {
+    if size > crate::store::MERGE_MAX {
+        return hash_file(full);
+    }
+    let bytes = fs::read(full)?;
+    let h = hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    f.stash(&h, &bytes);
+    Ok(h)
+}
+
+/// Once at start: the text of every file as it is now, for folders shared before versions were
+/// kept. A file changed since the index last saw it is left to the next look.
+fn stash_all(f: &Folder) {
+    let live: Vec<(String, Entry)> = f
+        .idx
+        .lk()
+        .entries
+        .iter()
+        .filter(|(_, e)| !e.deleted && e.is_file() && e.size <= crate::store::MERGE_MAX)
+        .map(|(p, e)| (p.clone(), e.clone()))
+        .collect();
+    for (p, e) in live {
+        let full = folder_path(&f.root, &p);
+        if f.base(&e.hash).is_none() && unchanged_here(&f.root, &full, Some(&e)) {
+            if let Ok(bytes) = fs::read(&full) {
+                if hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes)) == e.hash {
+                    f.stash(&e.hash, &bytes);
+                }
+            }
+        }
+    }
+}
+
+/// Two versions of a text file changed apart, merged as git would: changes to different lines
+/// are both kept. Ok(None) when the same lines were changed (or it cannot be told), which is a clash.
+fn merged(f: &Folder, mine: &Path, l: &Entry, theirs: &Path, re: &Entry) -> Option<Vec<u8>> {
+    if l.size > crate::store::MERGE_MAX || re.size > crate::store::MERGE_MAX {
+        return None;
+    }
+    let base = f.base(&crate::store::ancestor(l, re)?)?;
+    let out =
+        crate::quiet("git").arg("merge-file").arg("-p").arg(mine).arg(base).arg(theirs).stdin(std::process::Stdio::null()).output().ok()?;
+    (out.status.code() == Some(0)).then_some(out.stdout)
+}
+
+/// The loser of a clash tries a merge first. True when the file now holds both sides' changes.
+fn try_merge(f: &Folder, ix: &mut crate::store::Index, path: &str, full: &Path, l: &Entry, re: &Entry, theirs: &Path) -> bool {
+    let Some(text) = merged(f, full, l, theirs, re) else { return false };
+    let me = app().me();
+    let hash = hex(&<sha2::Sha256 as sha2::Digest>::digest(&text));
+    let tmp = f.root.join(SCRATCH).join(format!("{}.merge", hex(&random(8))));
+    if fs::write(&tmp, &text).is_err() || !f.keep(full, &l.hash) {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    if fs::rename(&tmp, full).is_err() {
+        let _ = fs::rename(f.kept_dir.join(&l.hash), full);
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    f.stamp_kept(&l.hash);
+    let mt = fs::metadata(full).map_or(0, |m| mtime(&m));
+    ix.take_remote(path, re, mt);
+    if hash != re.hash {
+        ix.local_change(&me, path, text.len() as u64, mt, hash.clone(), false);
+        if let Some(e) = ix.entries.get_mut(path) {
+            // Both sides are where it came from.
+            e.anc.insert(1.min(e.anc.len()), l.hash.clone());
+            e.anc.truncate(12);
+        }
+        f.stash(&hash, &text);
+    }
+    f.note_kept("merged", path, &re.by, &l.hash, &l.by);
+    true
 }
 
 fn prune_board(f: &Folder) {
@@ -246,7 +325,7 @@ pub fn scan(f: &Folder) {
     };
     let hashed: Vec<_> = todo
         .into_iter()
-        .filter_map(|(i, seq)| Some((i.hash.clone().or_else(|| hash_file(&folder_path(&f.root, &i.path)).ok())?, i, seq)))
+        .filter_map(|(i, seq)| Some((i.hash.clone().or_else(|| hash_stash(f, &folder_path(&f.root, &i.path), i.size).ok())?, i, seq)))
         .collect();
     let mut ix = f.idx.lk();
     for (h, i, seq) in hashed {
@@ -587,6 +666,19 @@ fn step(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<(), String> {
         Act::Fetch(mut conflict) => {
             // The version here that this one replaces is put aside, never lost: a save from a
             // program that still showed the old text replaces someone's work without any clash.
+            let me = app().me();
+            if let (true, Some(l), Some(theirs)) = (conflict, l.as_ref().filter(|e| !e.deleted && e.is_file()), tmp.as_ref()) {
+                // Changed apart: when the two touched different lines, both changes are kept in one file.
+                if try_merge(f, &mut ix, path, &full, l, re, theirs) {
+                    let _ = fs::remove_file(theirs);
+                    return Ok(());
+                }
+                // A real clash. The copy beside the file is made by the laptop whose version it
+                // is; any other laptop that still had that version just puts it aside.
+                if l.by != me {
+                    conflict = false;
+                }
+            }
             let old = l.as_ref().filter(|e| !conflict && tmp.is_some() && !e.deleted && e.is_file() && full.is_file());
             let mut kept = false;
             if let Some(old) = old {
@@ -610,10 +702,11 @@ fn step(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<(), String> {
                 }
             }
             let renamed_aside = conflict && old.is_none();
+            let copy = conflict_name(&full, &app().cfg().device_name);
             let put = || -> io::Result<()> {
                 fs::create_dir_all(full.parent().unwrap())?;
                 if renamed_aside {
-                    fs::rename(&full, conflict_name(&full, &app().cfg().device_name))?;
+                    fs::rename(&full, &copy)?;
                 }
                 match (&tmp, re.hash.strip_prefix("link:")) {
                     (Some(tmp), _) => fs::rename(tmp, &full),
@@ -635,6 +728,17 @@ fn step(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<(), String> {
             }
             let mt = if re.is_file() { fs::metadata(&full).map_or(re.mtime, |m| mtime(&m)) } else { 0 };
             ix.take_remote(path, re, mt);
+            // The copy is entered at once with the line of versions it came from and the file it
+            // belongs to, so any laptop can show the two side by side from what both started with.
+            if let (true, Some(l)) = (renamed_aside, l.as_ref().filter(|e| !e.deleted && e.is_file())) {
+                let rel =
+                    format!("{}{}", path.rfind('/').map_or("", |i| &path[..=i]), copy.file_name().unwrap_or_default().to_string_lossy());
+                let mt = fs::metadata(&copy).map_or(l.mtime, |m| mtime(&m));
+                ix.local_change(&me, &rel, l.size, mt, l.hash.clone(), false);
+                if let Some(e) = ix.entries.get_mut(&rel) {
+                    (e.anc, e.of, e.exec) = (l.anc.clone(), path.to_string(), l.exec);
+                }
+            }
             if re.is_file() {
                 let (hash, over) = old.filter(|_| kept).map_or(("", ""), |o| (o.hash.as_str(), o.by.as_str()));
                 f.note_kept(if conflict { "conflict" } else { "got" }, path, &re.by, hash, over);
@@ -692,11 +796,18 @@ fn fetch(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<PathBuf, String
         }
     });
     let res = match got {
-        Ok(h) if h == re.hash => File::options()
-            .write(true)
-            .open(&tmp)
-            .and_then(|t| t.set_modified(UNIX_EPOCH + Duration::from_millis(re.mtime.max(0) as u64)))
-            .map_err(|e| e.to_string()),
+        Ok(h) if h == re.hash => {
+            if re.size <= crate::store::MERGE_MAX {
+                if let Ok(bytes) = fs::read(&tmp) {
+                    f.stash(&h, &bytes);
+                }
+            }
+            File::options()
+                .write(true)
+                .open(&tmp)
+                .and_then(|t| t.set_modified(UNIX_EPOCH + Duration::from_millis(re.mtime.max(0) as u64)))
+                .map_err(|e| e.to_string())
+        }
         Ok(_) => Err("changed while it was sent; again".into()),
         Err(e) => Err(e.to_string()),
     };

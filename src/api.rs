@@ -97,6 +97,8 @@ pub fn handle(req: &Req) -> Resp {
         "/api/invite" => return Resp::Json(200, pair::invite(&f.id)),
         "/api/history" => return Resp::Json(200, history(&f, req.q("path"))),
         "/api/tree" => return Resp::Json(200, tree(&f, req.q("seq"))),
+        "/api/clash" => return clash(&f, req.q("copy")).map_or_else(|e| Resp::err(404, e), |v| Resp::Json(200, v)),
+        "/api/clash/resolve" => return done(resolve(&f, &s("copy"), &s("text"))),
         "/api/board" => return Resp::Json(200, board(&f)),
         "/api/board/post" => return done(board_write(&f, "board", &s("text"))),
         "/api/board/now" => return done(board_write(&f, "now", &s("text"))),
@@ -171,6 +173,20 @@ fn folder_json(f: &Folder) -> Value {
     let me = a.me();
     let activity: Vec<Value> = f.act.lk().iter().take(60).map(|x| event_json(f, x, &me)).collect();
     let working = working(f, &me);
+    // Copies kept beside a file after a real clash, still waiting for someone to settle them.
+    let clashes: Vec<Value> = {
+        let ix = f.idx.lk();
+        ix.entries
+            .iter()
+            .filter(|(_, e)| !e.deleted && !e.of.is_empty())
+            .filter_map(|(p, e)| {
+                ix.entries
+                    .get(&e.of)
+                    .filter(|o| !o.deleted && o.is_file())
+                    .map(|o| json!({"copy": p, "path": e.of, "copy_by": a.name_of(&e.by), "file_by": a.name_of(&o.by)}))
+            })
+            .collect()
+    };
     let removed = a.cfg().folders.iter().find(|x| x.id == f.id).map(|x| x.removed.clone()).unwrap_or_default();
     let mut members: Vec<Value> = f
         .idx
@@ -189,6 +205,7 @@ fn folder_json(f: &Folder) -> Value {
         "pending": st.pending, "current": st.current, "error": st.error, "synced": synced, "peers": peers.iter().map(|p| &p.name).collect::<Vec<_>>(),
         "git": {"repo": g.repo, "branch": g.branch}, "activity": activity, "working": working, "skipped": st.skipped, "unportable": st.unportable,
         "members": members,
+        "clashes": clashes,
         "plain": peers.iter().filter(|p| st.plain.contains(&p.id)).map(|p| &p.name).collect::<Vec<_>>(),
     })
 }
@@ -393,6 +410,109 @@ fn board_setup(f: &Folder) -> Result<String, String> {
     let _ = std::fs::create_dir_all(folder_path(&f.root, NOW));
     git::keep_out_of_commits(&f.root);
     Ok("Agents that open this folder are now told how to work with the others".into())
+}
+
+/// A clash laid out for the window: the stretches the file and its copy agree on, and between
+/// them the stretches where each says something else, worked out from the version both started
+/// with (as git would mark them).
+fn clash(f: &Folder, copy: &str) -> Result<Value, String> {
+    let (ce, fe) = {
+        let ix = f.idx.lk();
+        let ce = ix.entries.get(copy).filter(|e| !e.deleted && !e.of.is_empty()).cloned().ok_or("That clash is settled already")?;
+        let fe = ix.entries.get(&ce.of).filter(|e| !e.deleted && e.is_file()).cloned().ok_or("The file it belongs to is gone")?;
+        (ce, fe)
+    };
+    let (file_full, copy_full) = (folder_path(&f.root, &ce.of), folder_path(&f.root, copy));
+    let read = |p: &Path| {
+        std::fs::read(p)
+            .ok()
+            .filter(|b| b.len() as u64 <= crate::store::MERGE_MAX && !b.contains(&0))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    let (Some(file_text), Some(copy_text)) = (read(&file_full), read(&copy_full)) else {
+        return Err("These are not text files; open the folder and keep the one you want".into());
+    };
+    let scratch = f.root.join(sync::SCRATCH);
+    let _ = std::fs::create_dir_all(&scratch);
+    let empty = scratch.join("empty.base");
+    let _ = std::fs::write(&empty, "");
+    let base = crate::store::ancestor(&ce, &fe).and_then(|h| f.base(&h)).unwrap_or(empty);
+    let out = quiet("git")
+        .args(["merge-file", "-p", "-L", "file", "-L", "base", "-L", "copy"])
+        .arg(&file_full)
+        .arg(&base)
+        .arg(&copy_full)
+        .stdin(Stdio::null())
+        .output();
+    let mut sections: Vec<Value> = Vec::new();
+    match out.ok().filter(|o| o.status.code().is_some_and(|c| (0..127).contains(&c))) {
+        Some(o) => {
+            let text = String::from_utf8_lossy(&o.stdout).into_owned();
+            let (mut same, mut a, mut b, mut state) = (String::new(), String::new(), String::new(), 0);
+            for line in text.split_inclusive('\n') {
+                match (state, line.trim_end()) {
+                    (0, "<<<<<<< file") => {
+                        if !same.is_empty() {
+                            sections.push(json!({"same": std::mem::take(&mut same)}));
+                        }
+                        state = 1;
+                    }
+                    (1, "=======") => state = 2,
+                    (2, ">>>>>>> copy") => {
+                        sections.push(json!({"file": std::mem::take(&mut a), "copy": std::mem::take(&mut b)}));
+                        state = 0;
+                    }
+                    (0, _) => same.push_str(line),
+                    (1, _) => a.push_str(line),
+                    (_, _) => b.push_str(line),
+                }
+            }
+            if !same.is_empty() {
+                sections.push(json!({"same": same}));
+            }
+        }
+        // No git here: the two whole, to choose between.
+        None => sections.push(json!({"file": file_text, "copy": copy_text})),
+    }
+    let a = app();
+    Ok(json!({"path": ce.of, "copy": copy, "sections": sections, "file_by": a.name_of(&fe.by), "copy_by": a.name_of(&ce.by)}))
+}
+
+/// Settles a clash with the text chosen in the window: it becomes the file, and the copy (and the
+/// file as it was) are put aside, where they can still be brought back.
+fn resolve(f: &Folder, copy: &str, text: &str) -> Result<String, String> {
+    let (ce, fe) = {
+        let ix = f.idx.lk();
+        let ce = ix.entries.get(copy).filter(|e| !e.deleted && !e.of.is_empty()).cloned().ok_or("That clash is settled already")?;
+        let fe = ix.entries.get(&ce.of).filter(|e| !e.deleted && e.is_file()).cloned().ok_or("The file it belongs to is gone")?;
+        (ce, fe)
+    };
+    let (file_full, copy_full) = (folder_path(&f.root, &ce.of), folder_path(&f.root, copy));
+    if std::fs::read(&file_full).ok().as_deref() != Some(text.as_bytes()) {
+        let scratch = f.root.join(sync::SCRATCH);
+        std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+        let tmp = scratch.join(format!("{}.resolve", crate::hex(&crate::random(8))));
+        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        let kept = f.keep(&file_full, &fe.hash);
+        if let Err(e) = std::fs::rename(&tmp, &file_full) {
+            if kept {
+                let _ = std::fs::rename(f.kept_dir.join(&fe.hash), &file_full);
+            }
+            return Err(format!("cannot write (open in another program?): {}", e));
+        }
+        if kept {
+            f.stamp_kept(&fe.hash);
+        }
+        f.note_kept("resolved", &ce.of, &app().me(), if kept { &fe.hash } else { "" }, "");
+    } else {
+        f.note("resolved", &ce.of, &app().me());
+    }
+    if f.keep(&copy_full, &ce.hash) {
+        f.stamp_kept(&ce.hash);
+    } else {
+        let _ = std::fs::remove_file(&copy_full);
+    }
+    Ok(format!("Settled {}", ce.of.rsplit('/').next().unwrap_or(&ce.of)))
 }
 
 fn image_type(path: &str) -> Option<&'static str> {

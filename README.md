@@ -126,14 +126,19 @@ is what the kept versions and conflict copies below are for.
 
 ## Two people on one file
 
-Githost cannot merge two people's edits to one file, so it makes sure neither is ever lost and
-shows a clash before it happens:
+Githost makes sure nobody's edit is ever lost, merges what can be merged, and shows a clash
+before it happens:
 
 - **Working now** lists who is on which file: a file open in Word, Excel, LibreOffice, Vim or Emacs
   (found by the lock file those keep beside it), and any file saved in the last two minutes. A file
   two people are on turns red, and you are told once.
-- **Saved at the same moment**: the later save stays under the file's name, and the other is kept
-  beside it as `name (Laptop's copy).ext`, on every laptop.
+- **Saved at the same moment, different lines**: the two are merged into one file, as git would
+  (text files up to 1 MB, with Git installed). The timeline says so, and each side's own version is
+  kept aside.
+- **Saved at the same moment, the same lines**: the later save stays under the file's name, the
+  other is kept beside it as `name (Laptop's copy).ext`, and every laptop shows the clash with
+  **Settle it**: the parts both agree on are already merged, and for each part they do not you
+  click the version to keep, or both.
 - **Saved over** (your program still showed the old text when you saved): the version that was
   replaced is put aside on each laptop that had it, for 30 days (up to 1 GB). The timeline says
   "saved over your version" with **Bring yours back**, which can itself be undone the same way. The
@@ -200,7 +205,6 @@ edited on one laptop and deleted on another is kept.
 
 ## Limits
 
-- Two people's edits to one file are never merged; see above for how neither is lost.
 - **Working now** knows a file is open only for programs that keep a lock file (Word, Excel,
   LibreOffice, Vim, Emacs); for others it knows when the file is saved.
 - The whole folder is looked through every second and a changed file is sent whole, which suits

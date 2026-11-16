@@ -207,6 +207,17 @@ pre .a { background: var(--add); } pre .d { background: var(--del); } pre .h { c
 .src span { padding: 0 14px 0 0; } .src span::before { counter-increment: ln; content: counter(ln); display: inline-block; width: 52px; padding-right: 14px; margin-right: 12px; text-align: right; color: var(--ink3); user-select: none; }
 .pic { padding: 24px; text-align: center; background: repeating-conic-gradient(var(--soft) 0 25%, var(--panel) 0 50%) 0 0 / 18px 18px; } .pic img { max-width: 100%; max-height: 70vh; }
 .notice { display: flex; gap: 10px; align-items: flex-start; background: #fbf3df; border: 1px solid #ecd9a6; color: #6b4e12; border-radius: 6px; padding: 9px 14px; font-size: 13px; margin-bottom: 14px; }
+.notice.clash { background: var(--bad-bg); border-color: #e9bdb7; color: #7a2c26; align-items: center; } .notice .btn { margin-left: auto; flex: none; }
+.sheet.xwide { width: min(980px, calc(100vw - 32px)); }
+.cl { max-height: 60vh; overflow-y: auto; border: 1px solid var(--line); border-radius: 6px; }
+.cl pre { margin: 0; border: 0; border-radius: 0; max-height: none; background: var(--panel); padding: 6px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cl .same pre { color: var(--ink2); } .cl .gap { text-align: center; color: var(--ink3); font-size: 12px; padding: 2px; background: var(--soft); cursor: pointer; }
+.cl .pick { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.cl .cside { min-width: 0; border-left: 3px solid transparent; cursor: pointer; } .cl .cside + .side { border-left-color: var(--line); }
+.cl .cside h4 { margin: 0; font-size: 12px; font-weight: 600; padding: 6px 12px; background: var(--soft); display: flex; align-items: center; gap: 8px; }
+.cl .cside.on { background: var(--add); } .cl .cside.on pre { background: var(--add); } .cl .cside.on h4 { background: #cfe8d6; }
+.cl .cside.off { opacity: .5; }
+.cl .both { grid-column: 1 / -1; text-align: center; padding: 5px; font-size: 12.5px; background: var(--soft); border-top: 1px solid var(--line); }
 .sw { display: flex; align-items: center; gap: 10px; cursor: pointer; } .sw input { width: 16px; height: 16px; accent-color: var(--pri-t); }
 
 .hello { max-width: 720px; margin: 0 auto; padding: 14vh 40px 40px; }
@@ -375,7 +386,8 @@ function render() {
   if (f.plain?.length) warn.push(`${names(f.plain.map(label))} ${f.plain.length > 1 ? 'are' : 'is'} on an older Githost, so what you exchange is not encrypted. Update Githost there.`);
   if (f.skipped?.length) warn.push(`${plural(f.skipped.length, 'file')} from the others cannot be kept on this system under ${f.skipped.length > 1 ? 'their names' : 'its name'} (${f.skipped.slice(0, 3).map(base).join(', ')}${f.skipped.length > 3 ? '…' : ''}). Rename ${f.skipped.length > 1 ? 'them' : 'it'} on the laptop ${f.skipped.length > 1 ? 'they come' : 'it comes'} from.`);
   if (f.unportable?.length) warn.push(`Windows laptops cannot take ${f.unportable.length > 1 ? 'these names' : 'this name'}: ${f.unportable.slice(0, 3).map(base).join(', ')}${f.unportable.length > 3 ? '…' : ''}. Avoid < > : " | ? * and names ending in a dot.`);
-  put($('#warn'), warn.map(w => `<div class="notice"><span>⚠</span><span>${esc(w)}</span></div>`).join(''));
+  const clashHtml = (f.clashes || []).map(c => `<div class="notice clash"><span>⚠</span><span><b>${esc(base(c.path))}</b> was changed on the same lines by ${esc(who(c.file_by))} and ${esc(who(c.copy_by))}. Both versions are kept.</span><button class="btn" data-clash="${esc(c.copy)}">Settle it</button></div>`).join('');
+  put($('#warn'), clashHtml + warn.map(w => `<div class="notice"><span>⚠</span><span>${esc(w)}</span></div>`).join(''));
   renderSetup(); renderWorking(f); renderCode(f); renderNow(); renderLine(f); renderBoard(f);
 }
 
@@ -431,12 +443,12 @@ const crumbs = (path, isFile) => {
 function md(src, dir, noOutside) {
   const f = folder(), pic = u => /^https?:/.test(u) ? u : `/api/raw?f=${f.id}&path=${encodeURIComponent(((dir ? dir + '/' : '') + u).replace(/^\.\//, ''))}`;
   // A picture from an outside address is shown as a link: loading it would tell that address who is reading.
-  const out = (u, label) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  const outside = (u, label) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${label}</a>`;
   const inline = t => esc(t)
-    .replace(/&#60;img\s[^]*?src=&#34;([^&]+)&#34;[^]*?&#62;/g, (m, u) => { if (noOutside && /^https?:/.test(u)) return out(u, 'picture'); const w = /width=&#34;(\d+)&#34;/.exec(m); return `<img src="${pic(u)}"${w ? ` width="${w[1]}"` : ''}>`; })
+    .replace(/&#60;img\s[^]*?src=&#34;([^&]+)&#34;[^]*?&#62;/g, (m, u) => { if (noOutside && /^https?:/.test(u)) return outside(u, 'picture'); const w = /width=&#34;(\d+)&#34;/.exec(m); return `<img src="${pic(u)}"${w ? ` width="${w[1]}"` : ''}>`; })
     .replace(/&#60;br\s*\/?&#62;/g, '<br>')
     .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, a, u) => noOutside && /^https?:/.test(u) ? out(u, a || 'picture') : `<img alt="${a}" src="${pic(u)}">`)
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, a, u) => noOutside && /^https?:/.test(u) ? outside(u, a || 'picture') : `<img alt="${a}" src="${pic(u)}">`)
     .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/(^|[\s(])\*([^*\s][^*]*)\*/g, '$1<i>$2</i>');
@@ -632,7 +644,8 @@ function renderLine(f) {
   renderPeople();
   const groups = [];
   for (const a of f.activity.filter(a => a.kind !== 'followed')) {
-    const verb = a.kind === 'deleted' ? 'deleted' : a.kind === 'conflict' ? 'conflict' : a.kind === 'restored' ? 'brought back' : 'changed', name = a.mine ? S.device.name : a.who, g = groups.at(-1);
+    if (a.kind === 'merged') { groups.push({ at: a.at, first: a.at, name: a.who, verb: 'merged', paths: [a.path] }); continue; }
+    const verb = a.kind === 'resolved' ? 'settled the clash in' : a.kind === 'deleted' ? 'deleted' : a.kind === 'conflict' ? 'conflict' : a.kind === 'restored' ? 'brought back' : 'changed', name = a.mine ? S.device.name : a.who, g = groups.at(-1);
     if (a.kept && a.over_mine && !a.mine && a.kind !== 'conflict') { groups.push({ at: a.at, first: a.at, name, verb: 'over', paths: [a.path], kept: a.kept, gone: a.kind === 'deleted' }); continue; }
     if (g && g.name === name && g.verb === verb && verb !== 'conflict' && g.first - a.at < 300000) { if (!g.paths.includes(a.path)) g.paths.push(a.path); }
     else groups.push({ at: a.at, first: a.at, name, verb, paths: [a.path] });
@@ -640,6 +653,7 @@ function renderLine(f) {
   const items = [...groups.map(g => ({ ...g, t: 'a' })), ...(L?.commits || []).map(c => ({ ...c, t: 'c' }))].sort((x, y) => y.at - x.at);
   put($('#line'), items.map(i => i.t === 'c' ? commitHtml(i) : `<div class="ev a">${av(i.name, 'sm')}<span class="ell">${i.verb === 'conflict'
       ? `<b>${esc(i.paths[0].split('/').pop())}</b> was changed here and by ${esc(who(i.name))}, so both copies are kept`
+      : i.verb === 'merged' ? `Changes by ${esc(who(i.name))} and here to <b style="color:var(--ink);font-weight:500">${esc(base(i.paths[0]))}</b> were merged into one`
       : i.verb === 'over' ? `${esc(who(i.name))} ${i.gone ? 'deleted' : 'saved over'} your version of <b style="color:var(--ink);font-weight:500">${esc(base(i.paths[0]))}</b></span><button class="link" style="flex:none;font-size:13px" data-restore="${i.kept}" data-path="${esc(i.paths[0])}">Bring yours back</button><span>`
       : `${esc(who(i.name))} ${i.verb} <b style="color:var(--ink);font-weight:500">${esc(i.paths[0].split('/').pop())}</b>${i.paths.length > 1 ? ` and ${plural(i.paths.length - 1, 'other')}` : ''}`}</span><span class="when">${ago(i.at)}</span></div>`).join('')
     || `<div class="none">${G?.repo ? 'No commits yet.' : 'What anyone changes shows up here as it happens.'}</div>`);
@@ -750,8 +764,44 @@ async function inviteSheet(f) {
     tick();
   } catch (e) { toast(e.message); }
 }
+// A clash, settled in the window: the parts both agree on, and for each part they do not, one side, the other, or both.
+async function clashSheet(copy) {
+  let d;
+  try { d = await api(`/api/clash?f=${sel}&copy=${encodeURIComponent(copy)}`); } catch (e) { return toast(e.message); }
+  const picks = d.sections.map(() => '');
+  sheet(`<h3>Settle ${esc(base(d.path))}</h3><p style="margin-bottom:12px">${esc(who(d.file_by))} and ${esc(who(d.copy_by))} changed the same lines. For each part, click the version to keep. Everything else is already merged.</p>
+    <div class="cl" id="cl"></div><div class="foot"><span class="who" id="left"></span><button class="btn ghost" data-close>Later</button><button class="btn" id="go" disabled>Save</button></div>`, (sh, close, fail) => {
+    sh.firstElementChild.classList.add('xwide');
+    const open = new Set();
+    const draw = () => {
+      $('#cl', sh).innerHTML = d.sections.map((s, i) => {
+        if (s.same != null) {
+          const lines = s.same.replace(/\n$/, '').split('\n');
+          if (lines.length <= 8 || open.has(i)) return `<div class="same"><pre>${esc(s.same)}</pre></div>`;
+          return `<div class="same"><pre>${esc(lines.slice(0, 3).join('\n'))}</pre><div class="gap" data-more="${i}">… ${lines.length - 6} lines the same …</div><pre>${esc(lines.slice(-3).join('\n'))}</pre></div>`;
+        }
+        const side = (k, name) => `<div class="cside ${picks[i] === k || picks[i] === 'both' ? 'on' : picks[i] ? 'off' : ''}" data-pick="${i}:${k}"><h4>${av(name, 'sm')}${esc(who(name))}${k === 'copy' ? ' (the copy)' : ' (in the file now)'}</h4><pre>${esc(s[k]) || '<span class="dim">nothing here</span>'}</pre></div>`;
+        return `<div class="pick">${side('file', d.file_by)}${side('copy', d.copy_by)}<div class="both"><button class="link" data-pick="${i}:both">${picks[i] === 'both' ? 'Keeping both, one after the other' : 'Keep both'}</button></div></div>`;
+      }).join('');
+      const left = d.sections.filter((s, i) => s.same == null && !picks[i]).length;
+      $('#left', sh).textContent = left ? `${plural(left, 'part')} left to choose` : 'All chosen';
+      $('#go', sh).disabled = !!left;
+    };
+    $('#cl', sh).onclick = e => {
+      const m = e.target.closest('[data-more]'), p = e.target.closest('[data-pick]');
+      if (m) { open.add(+m.dataset.more); draw(); }
+      else if (p) { const [i, k] = p.dataset.pick.split(':'); picks[+i] = k; draw(); }
+    };
+    $('#go', sh).onclick = () => {
+      const text = d.sections.map((s, i) => s.same != null ? s.same : picks[i] === 'both' ? s.file + s.copy : s[picks[i]]).join('');
+      $('#go', sh).disabled = true;
+      api('/api/clash/resolve', { f: sel, copy, text }).then(r => { close(); toast(r.message); tick(); }, e => { $('#go', sh).disabled = false; fail(e); });
+    };
+    draw();
+  });
+}
 // Who did what to which file, newest first; a version that was replaced or deleted comes back with one button.
-const said = e => e.kind === 'deleted' ? 'deleted' : e.kind === 'conflict' ? 'saved at the same moment as this laptop (both copies kept)' : e.kind === 'restored' ? 'brought back an older version of' : 'saved';
+const said = e => e.kind === 'merged' ? 'and this laptop both changed (merged into one)' : e.kind === 'resolved' ? 'settled the clash in' : e.kind === 'deleted' ? 'deleted' : e.kind === 'conflict' ? 'saved at the same moment as this laptop (both copies kept)' : e.kind === 'restored' ? 'brought back an older version of' : 'saved';
 async function historySheet(path) {
   const f = folder(); if (!f) return;
   sheet(`<h3>${path ? 'History of ' + esc(base(path)) : 'History of ' + esc(f.name)}</h3>
@@ -808,8 +858,9 @@ async function run(path, body) {
 }
 
 document.addEventListener('click', async e => {
-  const t = e.target.closest('[data-restore],[data-hist],[data-tab],[data-go],[data-view],[data-f],[data-dir],[data-do],[data-url],[data-c],[data-file]'), d = t?.dataset;
+  const t = e.target.closest('[data-clash],[data-restore],[data-hist],[data-tab],[data-go],[data-view],[data-f],[data-dir],[data-do],[data-url],[data-c],[data-file]'), d = t?.dataset;
   if (!t) return;
+  if (d.clash) return clashSheet(d.clash);
   if (d.restore) {
     try { toast((await api('/api/restore', { f: sel, path: d.path, hash: d.restore })).message); document.querySelectorAll('.shade').forEach(x => x.remove()); tick(); } catch (err) { toast(err.message); }
     return;

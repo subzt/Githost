@@ -3,7 +3,7 @@
 Goal: several people, each with a coding agent, work in one folder without overwriting each other
 or breaking each other's build. Same network only; that is the design.
 
-## Part 1: fix what is already there
+## Part 1: fix what is already there (done, except 7)
 
 1. Encryption cannot be switched off by someone on the network.
 2. One crash no longer takes the app down.
@@ -13,7 +13,7 @@ or breaking each other's build. Same network only; that is the design.
 6. Formatting and lint enforced on every push.
 7. Windows setup (firewall, Git install, sign-in) checked on a real Windows laptop.
 
-## Part 2: stop losing work to clashes
+## Part 2: stop losing work to clashes (done)
 
 8. Automatic merging: two saves of one file that touch different lines are combined.
 9. Clash view: when lines really conflict, both versions side by side, picked per section.
