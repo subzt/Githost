@@ -142,6 +142,7 @@ pub fn run(f: Arc<Folder>) {
             }
             // Every ten minutes or so: this laptop's own board messages older than 30 days go
             // (the others take the deletion, and keep them aside 30 days more).
+            crate::team::keep_new_checkpoints(&f);
             if rounds % 600 == 5 {
                 prune_board(&f);
                 f.prune_kept();
@@ -313,7 +314,17 @@ pub fn scan(f: &Folder) {
     let me = app().me();
     let claims = read_claims(f);
     f.st.lk().claims = claims.clone();
-    let theirs = |path: &str| if path.starts_with(".githost/") { None } else { crate::store::owner(&claims, path).filter(|c| c.by != me) };
+    // Whose a change to this path waits on: the laptop that has it claimed, or "" for this
+    // laptop's own drafts. None when it is free to go out.
+    let drafts = crate::store::Claim {
+        files: app().cfg().folders.iter().find(|x| x.id == f.id).map(|x| x.drafts.clone()).unwrap_or_default(),
+        ..Default::default()
+    };
+    let theirs = |path: &str| match path.starts_with(".githost/") {
+        true => None,
+        false if drafts.covers(path) => Some(String::new()),
+        false => crate::store::owner(&claims, path).filter(|c| c.by != me).map(|c| c.by.clone()),
+    };
     let mut held: std::collections::HashMap<String, String> = Default::default();
     // What looks changed, noted with the entry as it was; files are hashed outside the lock.
     let todo: Vec<_> = {
@@ -343,7 +354,7 @@ pub fn scan(f: &Folder) {
             // A file another laptop has claimed: the change is not entered, so it goes nowhere,
             // and is entered like any other once the claim is released.
             _ if i.hash.is_none() && theirs(&i.path).is_some() => {
-                held.insert(i.path.clone(), theirs(&i.path).map(|c| c.by.clone()).unwrap_or_default());
+                held.insert(i.path.clone(), theirs(&i.path).unwrap_or_default());
                 continue;
             }
             _ => {
@@ -399,8 +410,8 @@ pub fn scan(f: &Folder) {
     // Deepest first, so a folder's contents are gone on the others before the folder is.
     for p in missing.iter().rev().filter(|p| before.contains(*p)) {
         // Deleting a file someone else has claimed is held back like any other change to it.
-        if let Some(c) = theirs(p).filter(|_| ix.entries.get(p).is_some_and(|e| e.is_file())) {
-            held.insert(p.clone(), c.by.clone());
+        if let Some(by) = theirs(p).filter(|_| ix.entries.get(p).is_some_and(|e| e.is_file())) {
+            held.insert(p.clone(), by);
             continue;
         }
         if fs::symlink_metadata(folder_path(&f.root, p)).is_err() && !ignored_path(&rules, p) {
@@ -420,7 +431,7 @@ pub fn scan(f: &Folder) {
         st.held = held;
         newly
     };
-    for (path, by) in newly {
+    for (path, by) in newly.into_iter().filter(|(_, by)| !by.is_empty()) {
         let (a, name) = (app(), app().cfg().device_name.clone());
         let text = format!(
             "{} changed `{}`, which {} has claimed. The change is held on {}'s laptop and goes out when the claim is released.\n",

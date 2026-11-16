@@ -8,6 +8,7 @@ mod pair;
 mod setup;
 mod store;
 mod sync;
+mod team;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -170,7 +171,7 @@ fn data_dir() -> PathBuf {
     new
 }
 
-const COMMANDS: &[&str] = &["claim", "release", "say", "status", "who", "help", "--help", "-h"];
+const COMMANDS: &[&str] = &["claim", "release", "say", "status", "who", "draft", "share", "check", "checkpoint", "help", "--help", "-h"];
 const HELP: &str = "githost: work in a folder shared with Githost without stepping on the others
 
   githost status                 who has claimed what, clashes, and the newest board messages
@@ -179,6 +180,10 @@ const HELP: &str = "githost: work in a folder shared with Githost without steppi
                                  take files (or folders) for yourself; refused if someone has them
   githost release [<file>...]    give them back (all of yours when none is named)
   githost say \"message\"         post on the board for everyone
+  githost draft <file>...        keep your changes to these on this laptop until you share them
+  githost share [<file>...]      send them to everyone (all your drafts when none is named)
+  githost check                  the last result of the folder's check (its tests), and its output
+  githost checkpoint \"name\"     mark the folder as it is now, to roll back to from the window
 
 Run it inside the shared folder. Set GITHOST_AGENT to the agent's name (Claude, Codex, ...) so the
 others see whose agent it is, and GITHOST_PORT when Githost is not on its usual port.";

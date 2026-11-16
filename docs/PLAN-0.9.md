@@ -25,7 +25,7 @@ or breaking each other's build. Same network only; that is the design.
 12. Agent labels: history and the board show "Ravi's Claude" apart from "Ravi".
 13. Agent rules rewritten around the command, and tried with real Codex and Claude Code sessions.
 
-## Part 4: do not break each other's build
+## Part 4: do not break each other's build (done)
 
 14. Private drafts: files marked "not ready" stay on one laptop until shared.
 15. Shared test status: one laptop runs a chosen command; everyone sees pass or fail and whose change broke it.

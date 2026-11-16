@@ -143,6 +143,21 @@ board messages and changes made under a claim read "Ravi's Claude" rather than "
 `.git/info/exclude`). The rules ask agents to behave; nothing stops one that ignores them, which
 is what the kept versions and conflict copies below are for.
 
+## Not breaking each other's build
+
+- **Drafts.** **Keep private** on a file (or `githost draft <file>`) keeps your changes to it on
+  your laptop; everyone else's changes to it still arrive and are merged in. **Share** (or
+  `githost share`) sends them.
+- **Check.** One laptop gives the folder a command to run (⋯ → Check…), such as the project's
+  tests. It runs a few seconds after files stop changing, and every laptop shows the result
+  beside the folder's name: passing, or failing with what changed since it last passed, who changed
+  it, and the output. `githost check` gives agents the same. The command runs only on the laptop
+  that set it and is never sent to the others.
+- **Checkpoints.** ⋯ → Checkpoints… (or `githost checkpoint "name"`) marks the folder as it is now.
+  **Roll back** gives every file the content it had then, on every laptop, and puts aside files
+  made since. What it replaces can be brought back from History; files someone else has claimed
+  are left alone.
+
 ## Two people on one file
 
 Githost makes sure nobody's edit is ever lost, merges what can be merged, and shows a clash

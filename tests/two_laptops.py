@@ -208,6 +208,38 @@ try:
     rc, out = cli(PA, TMP, "status")
     check("outside a shared folder the command says so", rc == 1 and "not inside" in out, out)
 
+    # A draft: changes kept on one laptop until shared.
+    deep = lambda d: open(os.path.join(d, "sub", "deep.txt"), encoding="utf-8").read()
+    rc, out = cli(PB, B, "draft", "sub/deep.txt")
+    write(os.path.join(B, "sub", "deep.txt"), "x\nBeta's unfinished idea\n")
+    isdraft = wait_for(lambda: [(h["path"], h["by"]) for h in get(PB, "/api/state")["folders"][0]["held"]] == [("sub/deep.txt", "")])
+    time.sleep(4)
+    check("a draft stays on its own laptop", rc == 0 and isdraft and deep(A) == "x\n", f"{out} {deep(A)!r}")
+    rc, out = cli(PB, B, "share")
+    check("sharing sends it", rc == 0 and wait_for(lambda: "unfinished idea" in deep(A)) and settle() is not None, out)
+
+    # A checkpoint, a check that everyone sees, a change that breaks it, and rolling back.
+    good = read(A)
+    check("marking a checkpoint", "Marked" in post(PA, "/api/checkpoint", {"f": fid, "name": "all good"}).get("message", ""))
+    wait_for(lambda: len(get(PB, "/api/state")["folders"][0]["checkpoints"]) == 1)
+    cmd = f'"{sys.executable}" -c "import sys; sys.exit(open(\'code.txt\').read().count(\'BROKEN\'))"'
+    post(PA, "/api/check", {"f": fid, "cmd": cmd})
+    seen = lambda want: [(c["who"], c["ok"]) for c in get(PB, "/api/state")["folders"][0]["checks"]] == [("Alpha", want)]
+    check("one laptop's check passing is seen on the other", wait_for(lambda: seen(True), 40), str(get(PB, "/api/state")["folders"][0]["checks"]))
+    write(os.path.join(B, "code.txt"), good + "BROKEN by Beta\n")
+    write(os.path.join(B, "junk.txt"), "made after the checkpoint\n")
+    failing = wait_for(lambda: seen(False), 40)
+    c = (get(PB, "/api/state")["folders"][0]["checks"] or [{}])[0]
+    check("a change that breaks it turns it red, with what changed and who changed it", failing and ("code.txt", "Beta") in [(x["path"], x["who"]) for x in c.get("changed", [])], str(c))
+    rc, out = cli(PB, B, "check")
+    check("the command gives an agent the failure", rc == 1 and "FAILED" in out and "code.txt (Beta)" in out, out[:300])
+    cp = get(PB, "/api/state")["folders"][0]["checkpoints"][0]
+    msg = post(PB, "/api/rollback", {"f": fid, "id": cp["id"]}).get("message", "")
+    t = settle() or {}
+    check("rolling back from the other laptop restores the files on both", t.get("code.txt", b"").decode() == good and "junk.txt" not in t, msg + str(sorted(t)))
+    check("and the check passes again", wait_for(lambda: seen(True), 40))
+    post(PA, "/api/check", {"f": fid, "cmd": ""})
+
     # A save from a program still showing old text: no clash for the sync, but Alpha's work is replaced.
     write(os.path.join(A, "notes.txt"), "ALPHA's careful work\n")
     settle()
@@ -239,7 +271,7 @@ try:
 
     tr = get(PA, f"/api/tree?f={fid}&seq=")
     check("the file browser lists the folder", any(e["p"] == "sub/deep.txt" for e in tr["entries"]) and get(PA, f"/api/tree?f={fid}&seq={tr['seq']}").get("same"))
-    check("a file's text can be read in the window", get(PA, f"/api/file?f={fid}&path=sub/deep.txt").get("text") == "x\n")
+    check("a file's text can be read in the window", get(PA, f"/api/file?f={fid}&path=sub/deep.txt").get("text") == deep(A))
     check("nothing outside the folder can be read", "error" in get(PA, f"/api/file?f={fid}&path=../a.log"))
 
     # The board: a message posted in one window, one written as a file (as an agent would), and

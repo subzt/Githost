@@ -371,7 +371,7 @@ function render() {
   }
   const [d, text] = statusOf(f), inv = f.invite;
   put($('#head'), `<div class="t"><div class="status ${d === 'bad' ? 'bad' : ''}"><span class="dot ${d}"></span><span class="ell">${esc(text)}</span></div><h1>${esc(f.name)}</h1>
-    <div class="facts"><button class="mono ell" data-do="open" title="Open the folder">${esc(f.path)}</button><span>${plural(f.files, 'file')} · ${size(f.bytes)}</span><button data-do="history" class="link">History</button>${G?.branch ? `<span class="chip">${esc(G.branch)}</span>` : ''}</div></div>
+    <div class="facts"><button class="mono ell" data-do="open" title="Open the folder">${esc(f.path)}</button><span>${plural(f.files, 'file')} · ${size(f.bytes)}</span><button data-do="history" class="link">History</button>${checkChip(f)}${G?.branch ? `<span class="chip">${esc(G.branch)}</span>` : ''}</div></div>
     <div class="side"><span class="stack">${[S.device.name, ...f.peers].map(n => av(n, 'lg')).join('')}</span>
     <button class="btn ghost" data-do="invite">${inv ? `Code <span class="mono" style="color:var(--pri-t);font-weight:600;letter-spacing:.08em">${inv.code}</span>` : 'Invite'}</button>
     <button class="icon" data-do="menu"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></button></div>`);
@@ -389,7 +389,7 @@ function render() {
   if (f.skipped?.length) warn.push(`${plural(f.skipped.length, 'file')} from the others cannot be kept on this system under ${f.skipped.length > 1 ? 'their names' : 'its name'} (${f.skipped.slice(0, 3).map(base).join(', ')}${f.skipped.length > 3 ? '…' : ''}). Rename ${f.skipped.length > 1 ? 'them' : 'it'} on the laptop ${f.skipped.length > 1 ? 'they come' : 'it comes'} from.`);
   if (f.unportable?.length) warn.push(`Windows laptops cannot take ${f.unportable.length > 1 ? 'these names' : 'this name'}: ${f.unportable.slice(0, 3).map(base).join(', ')}${f.unportable.length > 3 ? '…' : ''}. Avoid < > : " | ? * and names ending in a dot.`);
   const clashHtml = (f.clashes || []).map(c => `<div class="notice clash"><span>⚠</span><span><b>${esc(base(c.path))}</b> was changed on the same lines by ${esc(who(c.file_by))} and ${esc(who(c.copy_by))}. Both versions are kept.</span><button class="btn" data-clash="${esc(c.copy)}">Settle it</button></div>`).join('');
-  const heldHtml = (f.held || []).map(h => `<div class="notice"><span>⏸</span><span>Your change to <b>${esc(base(h.path))}</b> is not shared: ${esc(label(h.by))} has claimed that file. It goes out when they release it. Ask on the board if you need it sooner.</span><button class="btn ghost" data-tab="board">Board</button></div>`).join('');
+  const heldHtml = (f.held || []).map(h => !h.by ? `<div class="notice"><span>✎</span><span>Your change to <b>${esc(base(h.path))}</b> is a draft: it stays on this laptop until you share it.</span><button class="btn" data-draft="${esc(h.path)}" data-on="">Share now</button></div>` : `<div class="notice"><span>⏸</span><span>Your change to <b>${esc(base(h.path))}</b> is not shared: ${esc(label(h.by))} has claimed that file. It goes out when they release it. Ask on the board if you need it sooner.</span><button class="btn ghost" data-tab="board">Board</button></div>`).join('');
   put($('#warn'), clashHtml + heldHtml + warn.map(w => `<div class="notice"><span>⚠</span><span>${esc(w)}</span></div>`).join(''));
   renderSetup(); renderWorking(f); renderCode(f); renderNow(); renderLine(f); renderBoard(f);
 }
@@ -432,6 +432,43 @@ function renderBoard(f) {
 async function boardTick() {
   const f = folder(); if (!f) return;
   try { const b = await api('/api/board?f=' + f.id); if (f.id === sel) { Bd = b; render(); } } catch {}
+}
+
+// The folder's check (its tests): one light for everyone, from whichever laptops run one.
+function checkChip(f) {
+  const cs = f.checks || [];
+  if (f.check_running) return '<button class="chip" data-do="check"><span class="dot busy" style="display:inline-block;margin-right:6px"></span>Checking…</button>';
+  if (!cs.length) return '';
+  const bad = cs.find(c => !c.ok);
+  return bad ? `<button class="chip" data-do="check" style="color:var(--bad);background:var(--bad-bg);font-weight:600">✗ Check failing</button>` : `<button class="chip" data-do="check" style="color:var(--ok);background:#e2f1e6;font-weight:600">✓ Check passing</button>`;
+}
+function checkSheet() {
+  const f = folder();
+  sheet(`<h3>Check</h3><p style="margin-bottom:12px">A command this laptop runs in the folder a few seconds after files stop changing, such as the project's tests. Everyone sees whether it passed, and after a failure what changed since it last passed. One laptop running it is enough.</p>
+    <div class="set" style="padding-top:0"><div class="k">On this laptop</div><div class="row"><input class="field mono" id="cc" placeholder="cargo test   ·   npm test   ·   pytest -q" value="${esc(f.check_cmd || '')}" spellcheck="false"><button class="btn ghost" id="cs">${f.check_cmd ? 'Save' : 'Start'}</button>${f.check_cmd ? '<button class="btn ghost" id="cx">Stop</button>' : ''}</div></div>
+    <div class="hist" style="margin-top:0">${(f.checks || []).map(c => `<div style="padding:8px 6px"><div class="hrow" style="padding:0 0 6px">${av(c.who, 'sm')}<div class="t"><b style="font-weight:600;color:var(--${c.ok ? 'ok' : 'bad'})">${c.ok ? 'Passed' : 'Failed'}</b> on ${esc(c.mine ? 'this laptop' : label(c.who) + "'s laptop")} <span class="mono">${esc(c.cmd)}</span></div><span class="w">${c.secs} s · ${ago(c.at)}</span></div>
+      ${!c.ok && c.changed?.length ? `<div class="sub" style="color:var(--ink2);font-size:13px;margin-bottom:6px">Changed since it last passed: ${c.changed.map(x => `<button class="link" data-hist="${esc(x.path)}">${esc(base(x.path))}</button> (${agentOf(x.who, x.agent, x.who === S.device.name)})`).join(', ')}</div>` : ''}
+      ${c.ok ? '' : `<pre style="max-height:260px;white-space:pre-wrap">${esc(c.output || '(it printed nothing)')}</pre>`}</div>`).join('') || '<div class="none">No laptop has run a check yet.</div>'}</div>
+    <div class="foot"><button class="btn" data-close>Done</button></div>`, (sh, close, fail) => {
+    sh.firstElementChild.classList.add('wide');
+    const set = cmd => api('/api/check', { f: f.id, cmd }).then(() => { close(); toast(cmd ? 'Checking after every change' : 'Check stopped'); tick(); }, fail);
+    $('#cs', sh).onclick = () => set($('#cc', sh).value);
+    if ($('#cx', sh)) $('#cx', sh).onclick = () => set('');
+  });
+}
+function pointsSheet() {
+  const f = folder();
+  sheet(`<h3>Checkpoints</h3><p style="margin-bottom:12px">Mark the folder when everything works. Rolling back gives every file the content it had then, on every laptop, and puts aside files made since; what it replaces can still be brought back from History. Files someone else has claimed are left alone.</p>
+    <div class="set" style="padding-top:0"><div class="row"><input class="field" id="pn" placeholder="Name it: login works"><button class="btn" id="pm">Mark now</button></div></div>
+    <div class="hist" style="margin-top:0">${(f.checkpoints || []).map(c => `<div class="hrow">${av(c.who, 'sm')}<div class="t"><b style="font-weight:600">${esc(c.name)}</b><div class="sub">${esc(c.mine ? 'You' : label(c.who))} · ${plural(c.n, 'file')}</div></div><button class="btn ghost" data-back="${esc(c.id)}" data-name="${esc(c.name)}">Roll back to this</button><span class="w">${ago(c.at)}</span></div>`).join('') || '<div class="none">None yet.</div>'}</div>
+    <div class="foot"><button class="btn" data-close>Done</button></div>`, (sh, close, fail) => {
+    sh.firstElementChild.classList.add('wide');
+    $('#pm', sh).onclick = () => api('/api/checkpoint', { f: f.id, name: $('#pn', sh).value }).then(r => { close(); toast(r.message); setTimeout(tick, 1500); }, fail);
+    sh.querySelectorAll('[data-back]').forEach(b => b.onclick = () => {
+      if (b.dataset.sure) { b.disabled = true; api('/api/rollback', { f: f.id, id: b.dataset.back }).then(r => { close(); sheet(`<h3>Rolled back</h3><p>${esc(r.message)}</p><div class="foot"><button class="btn" data-close>Done</button></div>`); tick(); }, e => { b.disabled = false; fail(e); }); }
+      else { b.dataset.sure = 1; b.textContent = 'Click again to roll everyone back'; b.classList.remove('ghost'); }
+    });
+  });
 }
 
 // ----- Files: the folder as a repository's front page shows it -----
@@ -506,7 +543,7 @@ function renderCode(f) {
     const st = changed.get(v.path), on = live.get(v.path);
     return put(el, `<div class="rbar">${branch}${crumbs(v.path, true)}</div>
       <div class="fview"><div class="top">${e ? av(e.by, 'sm') : ''}<span class="ell">${meta}</span>${st ? `<span class="st ${st}">${{ M: 'changed', A: 'new', D: 'deleted' }[st]}</span>` : ''}${on ? `<span class="live"></span><span>${esc(names([...on].map(who)))} on it now</span>` : ''}
-        <span class="r">${isMd && d?.text != null ? `<button class="btn ghost sm" data-do="src">${showSrc ? 'Preview' : 'Source'}</button>` : ''}<button class="btn ghost sm" data-hist="${esc(v.path)}">History</button></span></div>${body}</div>`);
+        <span class="r">${(f.drafts || []).some(x => v.path === x || v.path.startsWith(x.replace(/\/$/, '') + '/')) ? `<button class="btn sm" data-draft="${esc(v.path)}" data-on="">Share</button>` : `<button class="btn ghost sm" data-draft="${esc(v.path)}" data-on="1" title="Your changes to this file stay on this laptop until you share them">Keep private</button>`}${isMd && d?.text != null ? `<button class="btn ghost sm" data-do="src">${showSrc ? 'Preview' : 'Source'}</button>` : ''}<button class="btn ghost sm" data-hist="${esc(v.path)}">History</button></span></div>${body}</div>`);
   }
   const pre = cwd ? cwd + '/' : '', kids = new Map();
   for (const e of T.entries) {
@@ -805,7 +842,7 @@ async function clashSheet(copy) {
   });
 }
 // Who did what to which file, newest first; a version that was replaced or deleted comes back with one button.
-const said = e => e.kind === 'held' ? 'changed the file they had claimed; the change made here meanwhile was put aside:' : e.kind === 'merged' ? 'and this laptop both changed (merged into one)' : e.kind === 'resolved' ? 'settled the clash in' : e.kind === 'deleted' ? 'deleted' : e.kind === 'conflict' ? 'saved at the same moment as this laptop (both copies kept)' : e.kind === 'restored' ? 'brought back an older version of' : 'saved';
+const said = e => e.kind === 'rolled back' ? 'rolled the folder back to the checkpoint' : e.kind === 'held' ? 'changed the file they had claimed; the change made here meanwhile was put aside:' : e.kind === 'merged' ? 'and this laptop both changed (merged into one)' : e.kind === 'resolved' ? 'settled the clash in' : e.kind === 'deleted' ? 'deleted' : e.kind === 'conflict' ? 'saved at the same moment as this laptop (both copies kept)' : e.kind === 'restored' ? 'brought back an older version of' : 'saved';
 async function historySheet(path) {
   const f = folder(); if (!f) return;
   sheet(`<h3>${path ? 'History of ' + esc(base(path)) : 'History of ' + esc(f.name)}</h3>
@@ -847,7 +884,7 @@ function settingsSheet() {
 }
 function menu(anchor) {
   const f = folder(), r = anchor.getBoundingClientRect();
-  document.body.insertAdjacentHTML('beforeend', `<div class="menu" style="top:${r.bottom + 6}px;right:${Math.max(8, innerWidth - r.right)}px"><button data-do="open">Open folder</button><button data-do="history">History</button><button data-do="laptops">Laptops…</button><button data-do="invite">${f.invite ? 'Show the invite' : 'Invite'}</button><button data-m class="danger">Stop syncing this folder</button></div>`);
+  document.body.insertAdjacentHTML('beforeend', `<div class="menu" style="top:${r.bottom + 6}px;right:${Math.max(8, innerWidth - r.right)}px"><button data-do="open">Open folder</button><button data-do="history">History</button><button data-do="check">Check…</button><button data-do="points">Checkpoints…</button><button data-do="laptops">Laptops…</button><button data-do="invite">${f.invite ? 'Show the invite' : 'Invite'}</button><button data-m class="danger">Stop syncing this folder</button></div>`);
   const m = document.body.lastElementChild;
   setTimeout(() => document.addEventListener('click', () => m.remove(), { once: true }));
   $('[data-m]', m).onclick = () => sheet(`<h3>Stop syncing ${esc(f.name)}?</h3><p>The files stay on this laptop. Changes stop going to and coming from the others.</p>${buttons('Stop syncing', true)}`, (sh, close) => {
@@ -862,8 +899,9 @@ async function run(path, body) {
 }
 
 document.addEventListener('click', async e => {
-  const t = e.target.closest('[data-clash],[data-restore],[data-hist],[data-tab],[data-go],[data-view],[data-f],[data-dir],[data-do],[data-url],[data-c],[data-file]'), d = t?.dataset;
+  const t = e.target.closest('[data-draft],[data-clash],[data-restore],[data-hist],[data-tab],[data-go],[data-view],[data-f],[data-dir],[data-do],[data-url],[data-c],[data-file]'), d = t?.dataset;
   if (!t) return;
+  if (d.draft) return api('/api/draft', { f: sel, path: d.draft, on: !!d.on }).then(r => { toast(r.message); tick(); }, err => toast(err.message));
   if (d.clash) return clashSheet(d.clash);
   if (d.restore) {
     try { toast((await api('/api/restore', { f: sel, path: d.path, hash: d.restore })).message); document.querySelectorAll('.shade').forEach(x => x.remove()); tick(); } catch (err) { toast(err.message); }
@@ -897,6 +935,7 @@ document.addEventListener('click', async e => {
     commit: async () => { if (await run('/api/git/commit', { message: $('#msg').value }) && $('#msg')) $('#msg').value = ''; },
     pull: () => run('/api/git/pull'), push: () => run('/api/git/push'), history: () => historySheet(''),
     src: () => { showSrc = !showSrc; render(); },
+    check: () => checkSheet(), points: () => pointsSheet(),
     laptops: () => sheet(`<h3>Laptops in ${esc(f.name)}</h3><p>Removing a laptop gives the folder a new key. The laptops that stay get it by themselves the next time they talk to this one; the removed laptop keeps the files it has and gets nothing more.</p>
       <div class="hist" style="margin-top:0">${(f.members || []).map(m => `<div class="hrow">${av(m.name, 'sm')}<div class="t"><b style="font-weight:600">${esc(label(m.name))}</b><div class="sub">${m.online ? 'Here now' : 'Not on the network now'}</div></div><button class="btn ghost" data-rmdev="${m.id}">Remove</button></div>`).join('') || '<div class="none">No other laptop has joined yet.</div>'}</div>
       <div class="foot"><button class="link" style="margin-right:auto" data-do="rekey">Remove all of them…</button><button class="btn" data-close>Done</button></div>`, (sh, close, fail) => {

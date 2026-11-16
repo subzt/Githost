@@ -33,6 +33,10 @@ pub struct FolderCfg {
     /// Folders shared before 0.3 had a 12-letter code that both came from; read once, then dropped.
     #[serde(skip_serializing)]
     pub code: String,
+    /// The command this laptop runs as the folder's check (its tests, say); empty for none.
+    pub check: String,
+    /// Files and folders kept private here: changes to them stay on this laptop until shared.
+    pub drafts: Vec<String>,
     /// Laptops removed from this folder: not asked, not answered.
     pub removed: Vec<String>,
     /// After a laptop was removed here: the folder's new key for each laptop that stays, each
@@ -305,6 +309,9 @@ pub struct Status {
     pub missing: std::collections::HashSet<String>,
     /// The files each other laptop has open, and when it said so.
     pub others_open: HashMap<String, (Vec<String>, u64)>,
+    /// This laptop's check is running now; and whether it has run since the app started.
+    pub check_running: bool,
+    pub check_ran: bool,
     /// What every laptop has claimed, as of the last look.
     pub claims: Vec<Claim>,
     /// Files changed here that another laptop has claimed, with whose they are: the change stays
@@ -332,6 +339,8 @@ pub struct Folder {
     pub git: Mutex<crate::git::State>,
     pub git_busy: AtomicBool,
     pub gone: AtomicBool,
+    /// Checkpoints whose contents were already kept here, by the hash of their file.
+    pub points_seen: Mutex<std::collections::HashSet<String>>,
     /// Claims already read from .githost/now/, by path, with the hash they were read at.
     pub now_cache: Mutex<HashMap<String, (String, Claim)>>,
     /// Board messages already read, by path, with the hash they were read at.
@@ -416,9 +425,13 @@ impl Folder {
         let current: std::collections::HashSet<String> =
             self.idx.lk().entries.values().filter(|e| !e.deleted).map(|e| e.hash.clone()).collect();
         let now = now_ms();
+        let pinned = crate::team::pinned(self);
         for e in rd.flatten() {
             let old = e.metadata().is_ok_and(|m| now.saturating_sub(crate::mtime(&m).max(0) as u64) > 14 * 24 * 3600 * 1000);
-            if old && !current.contains(&e.file_name().to_string_lossy().into_owned()) {
+            if old
+                && !pinned.contains(&e.file_name().to_string_lossy().into_owned())
+                && !current.contains(&e.file_name().to_string_lossy().into_owned())
+            {
                 let _ = fs::remove_file(e.path());
             }
         }
@@ -556,6 +569,7 @@ impl App {
             gone: Default::default(),
             board_cache: Default::default(),
             now_cache: Default::default(),
+            points_seen: Default::default(),
             hist_file: dir.join(format!("{}.history.jsonl", fc.id)),
             kept_dir: dir.join(format!("{}.kept", fc.id)),
             base_dir: dir.join(format!("{}.base", fc.id)),
@@ -575,7 +589,9 @@ impl App {
         self.folders.write().unwrap_or_else(|e| e.into_inner()).push(f.clone());
         let g = f.clone();
         std::thread::spawn(move || crate::sync::run(f));
+        let t = g.clone();
         std::thread::spawn(move || crate::git::run(g));
+        std::thread::spawn(move || crate::team::run(t));
     }
 
     /// Gives a folder a new key (a fresh one, or the one just joined with) and starts it again with

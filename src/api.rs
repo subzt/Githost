@@ -102,6 +102,20 @@ pub fn handle(req: &Req) -> Resp {
         "/api/invite" => return Resp::Json(200, pair::invite(&f.id)),
         "/api/history" => return Resp::Json(200, history(&f, req.q("path"))),
         "/api/tree" => return Resp::Json(200, tree(&f, req.q("seq"))),
+        "/api/draft" => return done(draft(&f, &[s("path")], req.body["on"] == true)),
+        "/api/check" => {
+            let mut c = app().cfg();
+            if let Some(fc) = c.folders.iter_mut().find(|x| x.id == f.id) {
+                fc.check = s("cmd").trim().to_string();
+                app().save(&c);
+            }
+            drop(c);
+            // Run again with the new command, whatever the files say.
+            f.st.lk().check_ran = false;
+            return ok();
+        }
+        "/api/checkpoint" => return done(crate::team::checkpoint(&f, &s("name"))),
+        "/api/rollback" => return done(crate::team::rollback(&f, &s("id"))),
         "/api/clash" => return clash(&f, req.q("copy")).map_or_else(|e| Resp::err(404, e), |v| Resp::Json(200, v)),
         "/api/clash/resolve" => return done(resolve(&f, &s("copy"), &s("text"))),
         "/api/board" => return Resp::Json(200, board(&f)),
@@ -192,6 +206,9 @@ fn folder_json(f: &Folder) -> Value {
             })
             .collect()
     };
+    let (drafts, check_cmd) =
+        a.cfg().folders.iter().find(|x| x.id == f.id).map(|x| (x.drafts.clone(), x.check.clone())).unwrap_or_default();
+    let (checks, points) = (crate::team::checks(f), crate::team::checkpoints(f));
     let removed = a.cfg().folders.iter().find(|x| x.id == f.id).map(|x| x.removed.clone()).unwrap_or_default();
     let mut members: Vec<Value> = f
         .idx
@@ -211,7 +228,8 @@ fn folder_json(f: &Folder) -> Value {
         "git": {"repo": g.repo, "branch": g.branch}, "activity": activity, "working": working, "skipped": st.skipped, "unportable": st.unportable,
         "members": members,
         "clashes": clashes,
-        "held": st.held.iter().map(|(p, by)| json!({"path": p, "by": a.name_of(by)})).collect::<Vec<_>>(),
+        "held": st.held.iter().map(|(p, by)| json!({"path": p, "by": if by.is_empty() { String::new() } else { a.name_of(by) }})).collect::<Vec<_>>(),
+        "drafts": drafts, "checks": checks, "check_cmd": check_cmd, "check_running": st.check_running, "checkpoints": points,
         "claims": st.claims.iter().map(|c| json!({"who": a.name_of(&c.by), "mine": c.by == me, "agent": c.agent, "doing": c.doing, "files": c.files})).collect::<Vec<_>>(),
         "plain": peers.iter().filter(|p| st.plain.contains(&p.id)).map(|p| &p.name).collect::<Vec<_>>(),
     })
@@ -254,6 +272,31 @@ fn working(f: &Folder, me: &str) -> Vec<Value> {
             json!({"path": p, "who": a.name_of(id), "mine": id == me, "how": how, "at": at, "clash": others > 0})
         })
         .collect()
+}
+
+/// Keeps changes to these files or folders on this laptop (a draft), or shares them again.
+fn draft(f: &Folder, paths: &[String], on: bool) -> Result<String, String> {
+    if paths.iter().any(|p| !safe_path(p)) {
+        return Err("Name a file or folder in this folder".into());
+    }
+    let mut c = app().cfg();
+    let fc = c.folders.iter_mut().find(|x| x.id == f.id).ok_or("No such folder")?;
+    match (on, paths.is_empty()) {
+        (true, _) => paths.iter().for_each(|p| {
+            if !fc.drafts.contains(p) {
+                fc.drafts.push(p.clone());
+            }
+        }),
+        (false, true) => fc.drafts.clear(),
+        (false, false) => fc.drafts.retain(|d| !paths.contains(d)),
+    }
+    let left = fc.drafts.clone();
+    app().save(&c);
+    Ok(match (on, left.is_empty()) {
+        (true, _) => format!("Private on this laptop until you share: {}", left.join(", ")),
+        (false, true) => "Shared. Nothing is kept private now.".into(),
+        (false, false) => format!("Shared. Still private: {}", left.join(", ")),
+    })
 }
 
 /// A path typed in a terminal inside a shared folder, as the folder knows it: relative to the
@@ -307,7 +350,7 @@ fn cli(cwd: &str, args: &[String], agent: &str) -> Result<String, String> {
                 doing = args.get(i + 1).cloned();
                 i += 1;
             }
-            _ if args[0] == "say" => {}
+            _ if args[0] == "say" || args[0] == "checkpoint" => {}
             p => files.push(in_folder(&f.root, &cwd, p).ok_or(format!("{} is not in {}", p, f.name()))?),
         }
         i += 1;
@@ -427,8 +470,19 @@ fn cli(cwd: &str, args: &[String], agent: &str) -> Result<String, String> {
             }
             if !held.is_empty() {
                 out.push(String::new());
-                out.push("Changed here but NOT shared, because someone else has claimed them:".into());
-                out.extend(held.iter().map(|(p, by)| format!("  {} (claimed by {})", p, a.name_of(by))));
+                out.push("Changed here but NOT shared:".into());
+                out.extend(held.iter().filter(|(_, by)| !by.is_empty()).map(|(p, by)| format!("  {} (claimed by {})", p, a.name_of(by))));
+                out.extend(
+                    held.iter().filter(|(_, by)| by.is_empty()).map(|(p, _)| format!("  {} (your draft; githost share sends it)", p)),
+                );
+            }
+            for c in crate::team::checks(&f) {
+                out.push(String::new());
+                out.push(format!(
+                    "Check on {}'s laptop: {} (githost check shows the output)",
+                    c["who"].as_str().unwrap_or(""),
+                    if c["ok"] == true { "passing" } else { "FAILING" }
+                ));
             }
             let clashes: Vec<String> = f
                 .idx
@@ -459,6 +513,44 @@ fn cli(cwd: &str, args: &[String], agent: &str) -> Result<String, String> {
                 out.extend(msgs);
             }
             Ok(out.join("\n"))
+        }
+        Some("draft") if files.is_empty() => Err("Name the files: githost draft src/login.ts".into()),
+        Some("draft") => draft(&f, &files, true),
+        Some("share") => draft(&f, &files, false),
+        Some("checkpoint") => crate::team::checkpoint(&f, &args[1..].join(" ")),
+        Some("check") => {
+            let all = crate::team::checks(&f);
+            if all.is_empty() {
+                return Err("No check has run for this folder yet. One is set in Githost's window, under the folder's menu: Check.".into());
+            }
+            let mut out = Vec::new();
+            for c in &all {
+                let t = |k: &str| c[k].as_str().unwrap_or("").to_string();
+                out.push(format!(
+                    "{} on {}'s laptop: `{}` ({} s, {} s ago)",
+                    if c["ok"] == true { "PASSED" } else { "FAILED" },
+                    t("who"),
+                    t("cmd"),
+                    c["secs"],
+                    now_ms().saturating_sub(c["at"].as_u64().unwrap_or(0)) / 1000
+                ));
+                if c["ok"] != true {
+                    let changed: Vec<String> = c["changed"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|x| format!("{} ({})", x["path"].as_str().unwrap_or(""), x["who"].as_str().unwrap_or("")))
+                        .collect();
+                    if !changed.is_empty() {
+                        out.push(format!("Changed since it last passed: {}", changed.join(", ")));
+                    }
+                    out.push(t("output"));
+                }
+            }
+            match all.iter().all(|c| c["ok"] == true) {
+                true => Ok(out.join("\n")),
+                false => Err(out.join("\n")),
+            }
         }
         _ => Err("Try: githost help".into()),
     }
