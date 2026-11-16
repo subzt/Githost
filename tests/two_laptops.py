@@ -21,7 +21,12 @@ procs, failures = {}, []
 def start(name, port):
     log = open(os.path.join(TMP, name + ".log"), "ab")
     args = [BIN, "--data", os.path.join(TMP, name, "cfg"), "--port", str(port), "--disc", str(port + 1), "--disc-send", f"{PA + 1},{PB + 1},{PC + 1}", "--no-window"]
-    procs[name] = subprocess.Popen(args, stdout=log, stderr=log)
+    # Started from a folder that is then removed, as when run from inside a zip.
+    gone = os.path.join(TMP, name + "-started-here")
+    os.makedirs(gone, exist_ok=True)
+    procs[name] = subprocess.Popen(args, stdout=log, stderr=log, cwd=gone)
+    time.sleep(0.3)
+    shutil.rmtree(gone, ignore_errors=True)
 
 
 def stop(name):
@@ -111,6 +116,13 @@ try:
     write(os.path.join(A, "sub", "deep.txt"), "x\n")
     check("first files reach the other laptop", settle() is not None)
     fa = get(PA, "/api/state")["folders"][0]
+    su = get(PA, "/api/setup")
+    for _ in range(40):
+        if "git" in su:
+            break
+        time.sleep(0.5)
+        su = get(PA, "/api/setup")
+    check("git is found and runs although the folder Githost was started from is gone", su.get("git") is True, str(su))
     check("traffic between them is encrypted", fa["peers"] == ["Beta"] and fa["plain"] == [], str(fa.get("plain")))
 
     lost = []

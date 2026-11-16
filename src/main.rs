@@ -240,6 +240,10 @@ fn main() {
     let disc_send = arg("--disc-send").map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or(vec![disc]);
     let window = !args.iter().any(|a| a == "--no-window");
     let _ = fs::create_dir_all(&data);
+    // Work from the app's own folder, which stays put. The folder Githost was started from may go
+    // (run from inside a zip, or its download folder replaced by a newer one), and git, gh and
+    // everything else it starts then refuse to run at all.
+    let _ = std::env::set_current_dir(&data);
     std::panic::set_hook(Box::new(|info| log_line(&format!("crash: {}", info))));
     *LOG.lk() = fs::OpenOptions::new().create(true).append(true).open(data.join("log.txt")).ok();
 
