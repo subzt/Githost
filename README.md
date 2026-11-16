@@ -57,6 +57,11 @@ between, and a GitHub repository behind each one that anyone commits to with one
    and takes the history beside them. The other laptops connect by themselves. Each pal needs to be
    a collaborator on the repository to push.
 
+If two laptops in a folder are connected to different repositories, both say so, with a button to
+use the other's; **Change repository…** in the folder's ⋯ menu moves a laptop to another one at
+any time. The files stay as they are, and commits the new repository does not have are kept on a
+branch of their own.
+
 Closing the window keeps the folders syncing. Opening the app again brings the window back;
 **Settings → Quit** stops it, and **Settings** can start it with the laptop. Syncing works without Git; only the repository part needs it.
 

@@ -41,6 +41,15 @@ def post(port, path, body):
     return json.load(urllib.request.urlopen(r, timeout=60))
 
 
+def post_err(port, path, body):
+    """The error a request is refused with, or None when it went through."""
+    try:
+        post(port, path, body)
+    except urllib.error.HTTPError as e:
+        return json.load(e).get("error", "refused")
+    return None
+
+
 def get(port, path):
     return json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=30))
 
@@ -309,6 +318,35 @@ try:
     start("a", PA)
     time.sleep(3)
     check("the history survives a restart", get(PA, f"/api/history?f={fid}&path=")["total"] == n and n > 0)
+
+    # Two laptops in one folder connected to different repositories: both are told, and one click
+    # moves a laptop to the other's, files untouched.
+    def bare(name):
+        work, repo = os.path.join(TMP, name + "-work"), os.path.join(TMP, name + ".git")
+        g = lambda *a, cwd=work: subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", *a], cwd=cwd, check=True, capture_output=True)
+        os.makedirs(work)
+        g("init", "-q", "--bare", repo, cwd=TMP)
+        g("init", "-q")
+        write(os.path.join(work, "README.md"), name + "\n")
+        g("add", "-A"), g("commit", "-q", "-m", "first in " + name), g("branch", "-M", "main"), g("push", "-q", repo, "main")
+        return repo.replace(os.sep, "/")
+
+    if shutil.which("git"):
+        r1, r2 = bare("one"), bare("two")
+        gs = lambda port: get(port, f"/api/git?f={fid}")
+        check("connecting a repository", post(PA, "/api/git/connect", {"f": fid, "url": r1}).get("ok"))
+        check("the other laptop connects to the same one by itself", wait_for(lambda: gs(PB)["remote"] == r1, 40), str(gs(PB)))
+        before = tree(B)
+        msg = post(PB, "/api/git/switch", {"f": fid, "url": r2}).get("message", "")
+        check("a laptop can be moved to another repository, its files untouched", "Now connected" in msg and gs(PB)["remote"] == r2 and tree(B) == before, msg)
+        told = wait_for(lambda: [(d["who"], d["remote"]) for d in gs(PA)["differs"]] == [("Beta", r2)] and [(d["who"], d["remote"]) for d in gs(PB)["differs"]] == [("Alpha", r1)], 30)
+        check("both laptops are told they are on different repositories", told, f"{gs(PA)['differs']} {gs(PB)['differs']}")
+        post(PB, "/api/git/switch", {"f": fid, "url": gs(PB)["differs"][0]["remote"] if gs(PB)["differs"] else r1})
+        same = wait_for(lambda: gs(PA)["differs"] == [] and gs(PB)["differs"] == [] and gs(PB)["remote"] == r1 and gs(PA)["head"] == gs(PB)["head"] != "", 30)
+        check("one click puts it back on the other's, and the warning goes", same and tree(B) == before, f"{gs(PA)['differs']} {gs(PB)['differs']} {gs(PA)['head']} {gs(PB)['head']}")
+        bad = post_err(PB, "/api/git/switch", {"f": fid, "url": os.path.join(TMP, "nowhere.git").replace(os.sep, "/")})
+        check("a repository that does not answer changes nothing", bad and gs(PB)["remote"] == r1, str(bad))
+        settle()
 
     # Nobody can make a laptop answer in the clear by taking the "encrypt this" header off.
     import hashlib, hmac as hm

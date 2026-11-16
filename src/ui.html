@@ -390,7 +390,9 @@ function render() {
   if (f.unportable?.length) warn.push(`Windows laptops cannot take ${f.unportable.length > 1 ? 'these names' : 'this name'}: ${f.unportable.slice(0, 3).map(base).join(', ')}${f.unportable.length > 3 ? '…' : ''}. Avoid < > : " | ? * and names ending in a dot.`);
   const clashHtml = (f.clashes || []).map(c => `<div class="notice clash"><span>⚠</span><span><b>${esc(base(c.path))}</b> was changed on the same lines by ${esc(who(c.file_by))} and ${esc(who(c.copy_by))}. Both versions are kept.</span><button class="btn" data-clash="${esc(c.copy)}">Settle it</button></div>`).join('');
   const heldHtml = (f.held || []).map(h => !h.by ? `<div class="notice"><span>✎</span><span>Your change to <b>${esc(base(h.path))}</b> is a draft: it stays on this laptop until you share it.</span><button class="btn" data-draft="${esc(h.path)}" data-on="">Share now</button></div>` : `<div class="notice"><span>⏸</span><span>Your change to <b>${esc(base(h.path))}</b> is not shared: ${esc(label(h.by))} has claimed that file. It goes out when they release it. Ask on the board if you need it sooner.</span><button class="btn ghost" data-tab="board">Board</button></div>`).join('');
-  put($('#warn'), clashHtml + heldHtml + warn.map(w => `<div class="notice"><span>⚠</span><span>${esc(w)}</span></div>`).join(''));
+  // Two laptops in one folder on different repositories: their commits go to different places.
+  const repoHtml = (G?.differs || []).map(x => `<div class="notice clash"><span>⚠</span><span>This laptop commits to <b>${esc(G.repo_name)}</b>, but ${esc(label(x.who))} commits to <b>${esc(x.name)}</b>. Pick one, so everyone's commits go to the same place.</span><button class="btn" data-switch="${esc(x.remote)}">Use ${esc(x.name)} here</button></div>`).join('');
+  put($('#warn'), repoHtml + clashHtml + heldHtml + warn.map(w => `<div class="notice"><span>⚠</span><span>${esc(w)}</span></div>`).join(''));
   renderSetup(); renderWorking(f); renderCode(f); renderNow(); renderLine(f); renderBoard(f);
 }
 
@@ -884,7 +886,7 @@ function settingsSheet() {
 }
 function menu(anchor) {
   const f = folder(), r = anchor.getBoundingClientRect();
-  document.body.insertAdjacentHTML('beforeend', `<div class="menu" style="top:${r.bottom + 6}px;right:${Math.max(8, innerWidth - r.right)}px"><button data-do="open">Open folder</button><button data-do="history">History</button><button data-do="check">Check…</button><button data-do="points">Checkpoints…</button><button data-do="laptops">Laptops…</button><button data-do="invite">${f.invite ? 'Show the invite' : 'Invite'}</button><button data-m class="danger">Stop syncing this folder</button></div>`);
+  document.body.insertAdjacentHTML('beforeend', `<div class="menu" style="top:${r.bottom + 6}px;right:${Math.max(8, innerWidth - r.right)}px"><button data-do="open">Open folder</button><button data-do="history">History</button>${G?.repo ? '<button data-do="repo">Change repository…</button>' : ''}<button data-do="check">Check…</button><button data-do="points">Checkpoints…</button><button data-do="laptops">Laptops…</button><button data-do="invite">${f.invite ? 'Show the invite' : 'Invite'}</button><button data-m class="danger">Stop syncing this folder</button></div>`);
   const m = document.body.lastElementChild;
   setTimeout(() => document.addEventListener('click', () => m.remove(), { once: true }));
   $('[data-m]', m).onclick = () => sheet(`<h3>Stop syncing ${esc(f.name)}?</h3><p>The files stay on this laptop. Changes stop going to and coming from the others.</p>${buttons('Stop syncing', true)}`, (sh, close) => {
@@ -899,8 +901,9 @@ async function run(path, body) {
 }
 
 document.addEventListener('click', async e => {
-  const t = e.target.closest('[data-draft],[data-clash],[data-restore],[data-hist],[data-tab],[data-go],[data-view],[data-f],[data-dir],[data-do],[data-url],[data-c],[data-file]'), d = t?.dataset;
+  const t = e.target.closest('[data-switch],[data-draft],[data-clash],[data-restore],[data-hist],[data-tab],[data-go],[data-view],[data-f],[data-dir],[data-do],[data-url],[data-c],[data-file]'), d = t?.dataset;
   if (!t) return;
+  if (d.switch) return run('/api/git/switch', { url: d.switch });
   if (d.draft) return api('/api/draft', { f: sel, path: d.draft, on: !!d.on }).then(r => { toast(r.message); tick(); }, err => toast(err.message));
   if (d.clash) return clashSheet(d.clash);
   if (d.restore) {
@@ -936,6 +939,9 @@ document.addEventListener('click', async e => {
     pull: () => run('/api/git/pull'), push: () => run('/api/git/push'), history: () => historySheet(''),
     src: () => { showSrc = !showSrc; render(); },
     check: () => checkSheet(), points: () => pointsSheet(),
+    repo: () => sheet(`<h3>Change the repository</h3><p>The files stay as they are. This laptop's history moves to the repository you give; the other laptops are told and offered the same. Commits made here that the new repository does not have are kept on a branch of their own.</p>
+      <input class="field" id="ru" placeholder="owner/repo" spellcheck="false" value="${esc(G?.repo_name || '')}">${buttons('Change', true)}`,
+      (sh, close, fail) => $('#go', sh).onclick = () => { $('#go', sh).disabled = true; api('/api/git/switch', { f: sel, url: $('#ru', sh).value }).then(r => { close(); toast(r.message); gitTick(); loadLog(); }, e => { $('#go', sh).disabled = false; fail(e); }); }),
     laptops: () => sheet(`<h3>Laptops in ${esc(f.name)}</h3><p>Removing a laptop gives the folder a new key. The laptops that stay get it by themselves the next time they talk to this one; the removed laptop keeps the files it has and gets nothing more.</p>
       <div class="hist" style="margin-top:0">${(f.members || []).map(m => `<div class="hrow">${av(m.name, 'sm')}<div class="t"><b style="font-weight:600">${esc(label(m.name))}</b><div class="sub">${m.online ? 'Here now' : 'Not on the network now'}</div></div><button class="btn ghost" data-rmdev="${m.id}">Remove</button></div>`).join('') || '<div class="none">No other laptop has joined yet.</div>'}</div>
       <div class="foot"><button class="link" style="margin-right:auto" data-do="rekey">Remove all of them…</button><button class="btn" data-close>Done</button></div>`, (sh, close, fail) => {

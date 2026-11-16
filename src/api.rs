@@ -150,6 +150,7 @@ pub fn handle(req: &Req) -> Resp {
             return done(r);
         }
         "/api/git/commit" => return done(git::commit(&f, &s("message"))),
+        "/api/git/switch" => return done(git::switch(&f, &s("url"))),
         "/api/git/pull" => return done(git::pull(&f)),
         "/api/git/push" => return done(git::push(&f)),
         "/api/git/identity" if !s("name").trim().is_empty() && s("email").contains('@') => {

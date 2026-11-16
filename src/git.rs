@@ -30,6 +30,9 @@ pub struct State {
     pub suggest: String,
     pub connect_tried: u64,
     pub no_git: bool,
+    /// Laptops sharing this folder whose copy is connected to another repository than this one's,
+    /// with that repository and when they last said so. Commits from the two go to different places.
+    pub differs: std::collections::HashMap<String, (String, u64)>,
 }
 
 pub fn git(dir: &Path, args: &[&str], interactive: bool) -> Result<String, String> {
@@ -197,6 +200,13 @@ pub fn from_peer(f: &Folder, p: &Peer, g: &Value) {
             .replace("git@github.com:", "github.com/")
             .replace("https://", "")
     };
+    {
+        let mut gm = f.git.lk();
+        match same(&mine.remote) != same(&remote) && !mine.remote.is_empty() {
+            true => drop(gm.differs.insert(p.id.clone(), (remote.clone(), now_ms()))),
+            false => drop(gm.differs.remove(&p.id)),
+        }
+    }
     if same(&mine.remote) != same(&remote) || head.is_empty() {
         return;
     }
@@ -339,6 +349,54 @@ pub fn commit(f: &Folder, message: &str) -> Result<String, String> {
     push_now(f).map(|p| format!("Committed. {}", p)).map_err(|e| format!("Committed here, but not pushed: {}", e))
 }
 
+/// Points a folder that already has a repository at another one: the files stay as they are, and
+/// the branch moves to the new repository's. Commits made here that the new one does not have are
+/// left on a branch of their own (githost-before-switch-...), not lost.
+pub fn switch(f: &Folder, url: &str) -> Result<String, String> {
+    let (url, dir) = (normalize_url(url), &f.root);
+    if url.is_empty() {
+        return Err("Paste the repository's address".into());
+    }
+    if !dir.join(".git").exists() {
+        return connect(f, &url, true);
+    }
+    let _b = busy(f)?;
+    let old = git(dir, &["remote", "get-url", "origin"], false).unwrap_or_default();
+    let verb = if old.is_empty() { "add" } else { "set-url" };
+    git(dir, &["remote", verb, "origin", &url], false)?;
+    // The new one must answer before anything else is touched; if not, the old address goes back.
+    if let Err(e) = git(dir, &["fetch", "--quiet", "--prune", "origin"], true) {
+        let _ = match old.is_empty() {
+            true => git(dir, &["remote", "remove", "origin"], false),
+            false => git(dir, &["remote", "set-url", "origin", &old], false),
+        };
+        return Err(e);
+    }
+    let sym = git(dir, &["ls-remote", "--symref", "origin", "HEAD"], true).unwrap_or_default();
+    let branch = sym.lines().find_map(|l| l.strip_prefix("ref: refs/heads/")?.split_whitespace().next()).unwrap_or("main").to_string();
+    let target = format!("origin/{}", branch);
+    let mut kept = String::new();
+    if let Ok(head) = git(dir, &["rev-parse", "-q", "--verify", "HEAD"], false) {
+        if git(dir, &["merge-base", "--is-ancestor", &head, &target], false).is_err() {
+            kept = format!("githost-before-switch-{}", &head[..head.len().min(7)]);
+            let _ = git(dir, &["branch", "-f", &kept, &head], false);
+        }
+    }
+    git(dir, &["symbolic-ref", "HEAD", &format!("refs/heads/{}", branch)], false)?;
+    // An empty repository has no branch yet: the first commit here makes it.
+    if git(dir, &["rev-parse", "-q", "--verify", &target], false).is_ok() {
+        git(dir, &["reset", "-q", "--mixed", &target], false)?;
+        let _ = git(dir, &["branch", "-q", &format!("--set-upstream-to={}", target)], false);
+    }
+    f.git.lk().differs.clear();
+    moved(f, now_ms());
+    let name = web(&url).0;
+    Ok(match kept.is_empty() {
+        true => format!("Now connected to {}", name),
+        false => format!("Now connected to {}. The commits made here before are kept on the branch {}.", name, kept),
+    })
+}
+
 pub fn push(f: &Folder) -> Result<String, String> {
     let _b = busy(f)?;
     push_now(f)
@@ -404,6 +462,7 @@ pub fn status(f: &Folder) -> Value {
     json!({
         "repo": g.repo, "remote": g.remote, "repo_name": repo_name, "repo_web": repo_web, "branch": g.branch, "head": g.head,
         "ahead": g.ahead, "behind": g.behind, "error": g.error, "suggest": if g.repo { "" } else { g.suggest.as_str() }, "no_git": g.no_git,
+        "differs": g.differs.iter().filter(|(_, (_, at))| now_ms().saturating_sub(*at) < 15_000).map(|(id, (remote, _))| json!({"who": app().name_of(id), "remote": remote, "name": web(remote).0})).collect::<Vec<_>>(),
         "busy": f.git_busy.load(SeqCst), "changes": changes, "identity": {"name": id("user.name"), "email": id("user.email")},
     })
 }
