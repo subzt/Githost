@@ -2,6 +2,7 @@
 //! each says who it is and which folders it shares, by UDP broadcast on every network it is on, and
 //! answers at once when a new one asks. Laptops that cannot hear broadcasts can be added by address.
 
+use crate::Lk;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -96,7 +97,10 @@ impl<R: Read> Read for Unseal<R> {
             }
             let mut sealed = vec![0u8; len + 16];
             self.inner.read_exact(&mut sealed)?;
-            self.buf = self.c.decrypt(&nonce(&self.prefix, self.n).into(), &sealed[..]).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not sealed with this folder's key"))?;
+            self.buf = self
+                .c
+                .decrypt(&nonce(&self.prefix, self.n).into(), &sealed[..])
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not sealed with this folder's key"))?;
             (self.n, self.at) = (self.n + 1, 0);
             if len == 0 {
                 return Ok(0);
@@ -150,10 +154,15 @@ fn handle(s: TcpStream, handler: fn(&Req) -> Resp) -> io::Result<()> {
     let req = Req { method, path: url_decode(path), query, headers, body, remote, target: target.clone() };
     let mut w = BufWriter::with_capacity(256 * 1024, &s);
     let head = |code: u16, ctype: &str, len: u64, extra: &str| {
-        format!("HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n", code, ctype, len, extra)
+        format!(
+            "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n",
+            code, ctype, len, extra
+        )
     };
     match handler(&req) {
-        Resp::Page(p) => w.write_all(head(200, "text/html; charset=utf-8", p.len() as u64, "").as_bytes()).and_then(|_| w.write_all(p.as_bytes()))?,
+        Resp::Page(p) => {
+            w.write_all(head(200, "text/html; charset=utf-8", p.len() as u64, "").as_bytes()).and_then(|_| w.write_all(p.as_bytes()))?
+        }
         Resp::File(p) | Resp::Raw(p, "") => {
             let mut f = File::open(&p)?;
             let len = f.metadata()?.len();
@@ -225,14 +234,27 @@ impl Reply {
 
 /// A request to another laptop. With a folder's key, the reply is asked for encrypted (laptops on
 /// a version before 0.8 answer in the clear, and `sealed` says which it was).
-pub fn request_sealed(method: &str, addr: SocketAddr, target: &str, headers: &[(&str, String)], timeout: Duration, key: &[u8; 32]) -> io::Result<Reply> {
+pub fn request_sealed(
+    method: &str,
+    addr: SocketAddr,
+    target: &str,
+    headers: &[(&str, String)],
+    timeout: Duration,
+    key: &[u8; 32],
+) -> io::Result<Reply> {
     let mut h = headers.to_vec();
     h.push(("X-FS-Enc", "1".into()));
     let r = request(method, addr, target, &h, timeout)?;
     match r.prefix.clone() {
         Some(prefix) => {
             let inner = r.body.take(r.len.unwrap_or(u64::MAX));
-            Ok(Reply { status: r.status, len: None, sealed: true, prefix: None, body: Box::new(Unseal { inner, c: cipher(key), prefix, n: 0, buf: Vec::new(), at: 0 }) })
+            Ok(Reply {
+                status: r.status,
+                len: None,
+                sealed: true,
+                prefix: None,
+                body: Box::new(Unseal { inner, c: cipher(key), prefix, n: 0, buf: Vec::new(), at: 0 }),
+            })
         }
         None => Ok(r),
     }
@@ -242,7 +264,9 @@ pub fn request(method: &str, addr: SocketAddr, target: &str, headers: &[(&str, S
     let s = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
     s.set_read_timeout(Some(timeout))?;
     let extra: String = headers.iter().map(|(k, v)| format!("{}: {}\r\n", k, v)).collect();
-    (&s).write_all(format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n{}Content-Length: 0\r\n\r\n", method, target, addr, extra).as_bytes())?;
+    (&s).write_all(
+        format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n{}Content-Length: 0\r\n\r\n", method, target, addr, extra).as_bytes(),
+    )?;
     let mut body = BufReader::with_capacity(256 * 1024, s);
     let (first, h) = read_head(&mut body)?;
     let status = first.split_whitespace().nth(1).and_then(|x| x.parse().ok()).ok_or(io::ErrorKind::InvalidData)?;
@@ -271,7 +295,7 @@ pub fn hello(ask: bool) -> Value {
     let a = app();
     let (id, name) = (a.me(), a.cfg().device_name.clone());
     json!({"app": APP_TAG, "id": id, "name": name, "port": a.port, "folders": a.all().iter().map(|f| &f.id).collect::<Vec<_>>(), "ask": ask,
-           "invite": crate::pair::inviting(&a.pairing.lock().unwrap()), "handle": a.handle.lock().unwrap().clone()})
+           "invite": crate::pair::inviting(&a.pairing.lk()), "handle": a.handle.lk().clone()})
 }
 
 fn upsert(v: &Value, ip: IpAddr) -> bool {
@@ -282,7 +306,7 @@ fn upsert(v: &Value, ip: IpAddr) -> bool {
     let name = v["name"].as_str().unwrap_or("").to_string();
     let folders = v["folders"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect();
     app().learn_name(id, &name, v["handle"].as_str().unwrap_or(""));
-    let mut peers = app().peers.lock().unwrap();
+    let mut peers = app().peers.lk();
     if !peers.get(id).is_some_and(Peer::online) {
         log!("laptop {} ({}) at {}:{}", name, id, ip, port);
     }
@@ -293,7 +317,8 @@ fn upsert(v: &Value, ip: IpAddr) -> bool {
 
 /// The laptops sharing this folder that answered lately.
 pub fn for_folder(fid: &str) -> Vec<Peer> {
-    app().peers.lock().unwrap().values().filter(|p| p.online() && p.folders.iter().any(|f| f == fid)).cloned().collect()
+    let removed = app().cfg().folders.iter().find(|f| f.id == fid).map(|f| f.removed.clone()).unwrap_or_default();
+    app().peers.lk().values().filter(|p| p.online() && p.folders.iter().any(|f| f == fid) && !removed.contains(&p.id)).cloned().collect()
 }
 
 pub fn local_v4() -> Vec<(Ipv4Addr, u8)> {
@@ -332,11 +357,13 @@ pub fn start() {
     });
     thread::spawn(move || {
         let mut addrs = Vec::new();
-        for n in 0u64.. {
+        for n in 0..u64::MAX {
             // Every network's broadcast address, looked up again every half minute.
             if n % 15 == 0 {
                 addrs = vec![Ipv4Addr::BROADCAST];
-                addrs.extend(local_v4().iter().filter(|(_, p)| (1..31).contains(p)).map(|(a, p)| Ipv4Addr::from(u32::from(*a) | (u32::MAX >> p))));
+                addrs.extend(
+                    local_v4().iter().filter(|(_, p)| (1..31).contains(p)).map(|(a, p)| Ipv4Addr::from(u32::from(*a) | (u32::MAX >> p))),
+                );
             }
             // The first few ask for answers, so laptops already running show up at once.
             let msg = serde_json::to_vec(&hello(n < 3)).unwrap();

@@ -184,8 +184,14 @@ edited on one laptop and deleted on another is kept.
 - What laptops send each other is encrypted (ChaCha20-Poly1305) with a key made from the folder's
   key, and every request is signed with it. File names in requests are not hidden. A laptop still
   on a version before 0.8 is answered in the clear, and the window says so until it is updated.
-- **Reset access** (the folder's ⋯ menu) gives the folder a new key: every other laptop is shut out
-  at once and joins again with a new code. Use it when a laptop should no longer have the folder.
+- **Laptops…** (the folder's ⋯ menu) lists the laptops in a folder and removes one. The folder
+  gets a new key; each laptop that stays picks its copy up by itself (it is readable by that laptop
+  alone) the next time it talks to the one that did the removing, and the removed laptop keeps the
+  files it has and gets nothing more. **Remove all of them** shuts everyone out until they join
+  again with a new code.
+- Asking for an encrypted reply is part of what a request signs, so nobody on the network can
+  have a laptop answer in the clear, and a laptop that has once answered encrypted is never again
+  taken unencrypted.
 - Git on every laptop is set, for these folders only, not to change line endings and not to compare
   the "may be run" mark, so Windows and Linux laptops see the same files as unchanged. That mark
   itself travels between Linux laptops.

@@ -6,6 +6,7 @@
 //! answered for all of them at once and the joining laptop finds which one its code fits, so a try
 //! is still one guess, and it counts against every invite open.
 
+use crate::Lk;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -26,11 +27,14 @@ pub struct Invite {
     tries: u32,
 }
 
+/// A handshake under way: a key and folder per invite that was open, and until when it may finish.
+type Session = (Vec<(Vec<u8>, String)>, u64);
+
 #[derive(Default)]
 pub struct Pairing {
     invites: Vec<Invite>,
     /// Handshakes under way: a key and folder per invite that was open, and until when they may finish.
-    sessions: HashMap<String, (Vec<(Vec<u8>, String)>, u64)>,
+    sessions: HashMap<String, Session>,
 }
 
 fn is_open(i: &Invite) -> bool {
@@ -56,6 +60,35 @@ fn setup(code: &str) -> (RistrettoPoint, RistrettoPoint, Scalar) {
     (m, n, Scalar::from_bytes_mod_order_wide(&wide(&[b"foldersync pake w ", code.as_bytes()])))
 }
 
+/// Each laptop has a secret of its own and shows the others the point made from it. Two laptops
+/// that have each other's point share a secret nobody else in the folder can work out, which is
+/// how a folder's new key reaches the laptops that stay when one is removed.
+fn device_secret() -> Scalar {
+    let bytes: [u8; 32] = unhex(&app().cfg().secret).and_then(|b| b.try_into().ok()).unwrap_or([7; 32]);
+    Scalar::from_bytes_mod_order(bytes)
+}
+
+pub fn device_pub() -> String {
+    hex((device_secret() * G).compress().as_bytes())
+}
+
+fn shared(their_pub: &str) -> Option<Vec<u8>> {
+    Some((device_secret() * point(their_pub)?).compress().as_bytes().to_vec())
+}
+
+/// A folder key for the laptop with this point only: hidden under the secret shared with it, with a
+/// check that it came through whole.
+pub fn wrap_for(key_hex: &str, their_pub: &str) -> Option<String> {
+    let (dh, key) = (shared(their_pub)?, unhex(key_hex)?);
+    let hidden = hex(&wrap(&key, &dh));
+    Some(format!("{}:{}", hidden, hmac(&dh, &hidden)))
+}
+
+pub fn unwrap_from(blob: &str, their_pub: &str) -> Option<String> {
+    let (dh, (hidden, tag)) = (shared(their_pub)?, blob.split_once(':')?);
+    same(tag, &hmac(&dh, hidden)).then(|| unhex(hidden).map(|h| hex(&wrap(&h, &dh)))).flatten()
+}
+
 fn random_scalar() -> Scalar {
     Scalar::from_bytes_mod_order_wide(&random(64).try_into().unwrap())
 }
@@ -76,7 +109,7 @@ fn wrap(key: &[u8], session: &[u8]) -> Vec<u8> {
 
 /// Opens an invite to a folder, in place of the one it had, with a code no other open invite here has.
 pub fn invite(folder: &str) -> Value {
-    let mut p = app().pairing.lock().unwrap();
+    let mut p = app().pairing.lk();
     p.invites.retain(|i| i.folder != folder && is_open(i));
     let code = loop {
         let c = format!("{:04}", u32::from_le_bytes(random(4).try_into().unwrap()) % 10_000);
@@ -92,7 +125,7 @@ pub fn invite(folder: &str) -> Value {
 /// The inviting laptop's half of the handshake, once for each invite it has open.
 pub fn start(x: &str) -> Result<Value, String> {
     let x = point(x).ok_or("Not a point")?;
-    let mut p = app().pairing.lock().unwrap();
+    let mut p = app().pairing.lk();
     let (mut offers, mut keys) = (Vec::new(), Vec::new());
     for inv in p.invites.iter_mut().filter(|i| is_open(i)) {
         inv.tries += 1;
@@ -113,7 +146,7 @@ pub fn start(x: &str) -> Result<Value, String> {
 
 /// Hands the folder over once the other laptop has shown it has the same key, so the same code.
 pub fn finish(sid: &str, confirm: &str) -> Result<Value, String> {
-    let mut p = app().pairing.lock().unwrap();
+    let mut p = app().pairing.lk();
     let (keys, until) = p.sessions.remove(sid).ok_or("No such handshake")?;
     let (key, folder) = keys.into_iter().find(|(k, _)| same(confirm, &hmac(k, "A"))).filter(|_| until > now_ms()).ok_or("Wrong code")?;
     p.invites.iter_mut().for_each(|i| i.tries = i.tries.saturating_sub(1)); // it finished, so it was no guess
@@ -127,10 +160,12 @@ pub fn join(code: &str, path: &str) -> Result<String, String> {
     if code.len() != 4 {
         return Err("The code is 4 digits".into());
     }
-    let peers: Vec<_> = app().peers.lock().unwrap().values().filter(|p| p.online() && p.inviting).cloned().collect();
+    let peers: Vec<_> = app().peers.lk().values().filter(|p| p.online() && p.inviting).cloned().collect();
     if peers.is_empty() {
         if crate::setup::state()["firewall"]["ok"] == false {
-            return Err("No invite heard: this laptop's firewall keeps the others out. Choose Allow under This laptop, then try again.".into());
+            return Err(
+                "No invite heard: this laptop's firewall keeps the others out. Choose Allow under This laptop, then try again.".into()
+            );
         }
         return Err("No laptop on this network is inviting right now".into());
     }

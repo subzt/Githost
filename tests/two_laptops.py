@@ -8,11 +8,11 @@ saving the same file at the same moment loses nothing, that a version saved over
 other can be brought back, that an open file (its lock file) shows as being worked on, that a
 save-by-rename sends no deletion, and that the history survives a restart. Exits 1 on any failure.
 """
-import json, os, random, shutil, subprocess, sys, tempfile, threading, time, urllib.request
+import json, os, random, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 
 BIN = os.path.abspath(sys.argv[1])
 ROUNDS = int(sys.argv[2]) if len(sys.argv) > 2 else 8
-PA, PB = 47950, 47960
+PA, PB, PC = 47950, 47960, 47970
 TMP = tempfile.mkdtemp(prefix="githost-test-")
 A, B = os.path.join(TMP, "a", "share"), os.path.join(TMP, "b", "share")
 procs, failures = {}, []
@@ -20,7 +20,7 @@ procs, failures = {}, []
 
 def start(name, port):
     log = open(os.path.join(TMP, name + ".log"), "ab")
-    args = [BIN, "--data", os.path.join(TMP, name, "cfg"), "--port", str(port), "--disc", str(port + 1), "--disc-send", f"{PA + 1},{PB + 1}", "--no-window"]
+    args = [BIN, "--data", os.path.join(TMP, name, "cfg"), "--port", str(port), "--disc", str(port + 1), "--disc-send", f"{PA + 1},{PB + 1},{PC + 1}", "--no-window"]
     procs[name] = subprocess.Popen(args, stdout=log, stderr=log)
 
 
@@ -176,6 +176,66 @@ try:
     start("a", PA)
     time.sleep(3)
     check("the history survives a restart", get(PA, f"/api/history?f={fid}&path=")["total"] == n and n > 0)
+
+    # Nobody can make a laptop answer in the clear by taking the "encrypt this" header off.
+    import hashlib, hmac as hm
+    cfg = json.load(open(os.path.join(TMP, "b", "cfg", "config.json")))
+    key, me, t = bytes.fromhex(cfg["folders"][0]["key"]), cfg["device_id"], str(int(time.time()))
+    target = f"/p/{fid}/changes?since=0"
+    def ask(suffix, header):
+        mac = hm.new(key, f"fs1|{me}|{t}|{target}{suffix}".encode(), hashlib.sha256).hexdigest()
+        h = {"X-FS-Device": me, "X-FS-Time": t, "X-FS-Auth": mac, **({"X-FS-Enc": "1"} if header else {})}
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PA}{target}", headers=h), timeout=10)
+            return r.status, r.headers.get("X-FS-Enc") is not None
+        except urllib.error.HTTPError as e:
+            return e.code, False
+    check("a request for an encrypted reply is answered encrypted", ask("|enc", True) == (200, True), str(ask("|enc", True)))
+    check("with the encryption header stripped it is refused, not answered in the clear", ask("|enc", False)[0] == 403, str(ask("|enc", False)))
+
+    # A third laptop joins; then Beta is removed. Gamma stays in sync without joining again.
+    C = os.path.join(TMP, "c", "share")
+    os.makedirs(C)
+    start("c", PC)
+    time.sleep(2.5)
+    post(PC, "/api/device", {"name": "Gamma"})
+    for x, y in ((PC, PA), (PC, PB), (PA, PC), (PB, PC)):
+        post(x, "/api/peers/add", {"addr": f"127.0.0.1:{y}"})
+    code = post(PA, "/api/invite", {"f": fid})["code"]
+    time.sleep(4)
+    post(PC, "/api/folders/join", {"code": str(code), "path": C})
+    for _ in range(120):
+        if tree(C) == tree(A) == tree(B):
+            break
+        time.sleep(0.5)
+    check("a third laptop joins and gets everything", tree(C) == tree(A) and len(tree(C)) > 2)
+    time.sleep(4)
+    members = {m["name"]: m["id"] for m in get(PA, "/api/state")["folders"][0]["members"]}
+    check("the folder lists its laptops", set(members) == {"Beta", "Gamma"}, str(members))
+    post(PA, "/api/folders/remove-laptop", {"f": fid, "id": members.get("Beta", "")})
+    time.sleep(6)
+    write(os.path.join(A, "after-removal.txt"), "not for Beta\n")
+    for _ in range(60):
+        if os.path.exists(os.path.join(C, "after-removal.txt")):
+            break
+        time.sleep(0.5)
+    time.sleep(4)
+    check("the laptop that stays gets the new key by itself and keeps syncing", os.path.exists(os.path.join(C, "after-removal.txt")))
+    check("the removed laptop gets nothing more", not os.path.exists(os.path.join(B, "after-removal.txt")))
+    write(os.path.join(C, "from-gamma.txt"), "still in\n")
+    for _ in range(40):
+        if os.path.exists(os.path.join(A, "from-gamma.txt")):
+            break
+        time.sleep(0.5)
+    time.sleep(3)
+    check("and it works the other way too, still without Beta", os.path.exists(os.path.join(A, "from-gamma.txt")) and not os.path.exists(os.path.join(B, "from-gamma.txt")))
+    fa = get(PA, "/api/state")["folders"][0]
+    check("the one who removed it shows no error", fa["error"] == "" and fa["peers"] == ["Gamma"], f"{fa['error']} {fa['peers']}")
+    stop("c")
+    shutil.rmtree(os.path.join(B, ".githost-tmp"), ignore_errors=True)
+    for name in ("after-removal.txt", "from-gamma.txt"):
+        os.remove(os.path.join(A, name))
+    time.sleep(3)
 
     # Access reset on Alpha shuts Beta out until it joins again.
     post(PA, "/api/folders/rekey", {"f": fid})

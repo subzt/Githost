@@ -3,6 +3,7 @@
 //! whether one version came after the other or the two were changed apart, which is a conflict.
 //! Each entry also carries the local sequence number it changed at, so laptops ask only for what is new.
 
+use crate::Lk;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,11 +33,16 @@ pub struct FolderCfg {
     /// Folders shared before 0.3 had a 12-letter code that both came from; read once, then dropped.
     #[serde(skip_serializing)]
     pub code: String,
+    /// Laptops removed from this folder: not asked, not answered.
+    pub removed: Vec<String>,
+    /// After a laptop was removed here: the folder's new key for each laptop that stays, each
+    /// readable by that laptop only. They fetch theirs the next time they are turned away.
+    pub rekeys: HashMap<String, String>,
 }
 
 impl FolderCfg {
     pub fn new(path: &str) -> FolderCfg {
-        FolderCfg { id: hex(&random(12)), key: hex(&random(32)), path: path.to_string(), code: String::new() }
+        FolderCfg { id: hex(&random(12)), key: hex(&random(32)), path: path.to_string(), ..Default::default() }
     }
 }
 
@@ -51,6 +57,8 @@ pub struct Config {
     pub names: HashMap<String, String>,
     /// Their git names (handles), so a laptop called PC1145 always shows whose it is.
     pub handles: HashMap<String, String>,
+    /// This laptop's own secret (see pair::device_pub), never sent anywhere.
+    pub secret: String,
 }
 
 pub type Vv = BTreeMap<String, u64>;
@@ -124,6 +132,10 @@ pub struct Index {
     /// When this folder's commit last moved here, and to which: the newest move wins.
     pub git_at: u64,
     pub git_head: String,
+    /// Every laptop this one has exchanged this folder with, and the point of its secret.
+    pub members: HashMap<String, String>,
+    /// Laptops that have answered encrypted: an answer in the clear from one of them is refused.
+    pub sealed: std::collections::HashSet<String>,
     #[serde(skip)]
     pub dirty: bool,
 }
@@ -229,6 +241,8 @@ pub struct Folder {
     pub git: Mutex<crate::git::State>,
     pub git_busy: AtomicBool,
     pub gone: AtomicBool,
+    /// Board messages already read, by path, with the hash they were read at.
+    pub board_cache: Mutex<HashMap<String, (String, String)>>,
     ix_file: PathBuf,
     hist_file: PathBuf,
     /// Where versions replaced or deleted by another laptop are put aside, named by their hash.
@@ -243,7 +257,7 @@ impl Folder {
     /// As note, for a change that replaced a version put aside under `kept` (made by `over`).
     pub fn note_kept(&self, kind: &str, path: &str, who: &str, kept: &str, over: &str) {
         let ev = Activity { at: now_ms(), kind: kind.into(), path: path.into(), who: who.into(), kept: kept.into(), over: over.into() };
-        let mut a = self.act.lock().unwrap();
+        let mut a = self.act.lk();
         if let Ok(mut out) = fs::OpenOptions::new().create(true).append(true).open(&self.hist_file) {
             use std::io::Write;
             let _ = writeln!(out, "{}", serde_json::to_string(&ev).unwrap());
@@ -282,8 +296,9 @@ impl Folder {
     /// Drops versions put aside long ago, and the oldest ones past the space they may take.
     pub fn prune_kept(&self) {
         let Ok(rd) = fs::read_dir(&self.kept_dir) else { return };
-        let mut all: Vec<(u64, u64, PathBuf)> = rd.flatten().filter_map(|e| e.metadata().ok().map(|m| (crate::mtime(&m).max(0) as u64, m.len(), e.path()))).collect();
-        all.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut all: Vec<(u64, u64, PathBuf)> =
+            rd.flatten().filter_map(|e| e.metadata().ok().map(|m| (crate::mtime(&m).max(0) as u64, m.len(), e.path()))).collect();
+        all.sort_by_key(|a| std::cmp::Reverse(a.0));
         let (now, mut total) = (now_ms(), 0);
         for (at, len, p) in all {
             total += len;
@@ -332,6 +347,9 @@ pub fn init(data: PathBuf, port: u16, disc_port: u16, disc_send: Vec<u16>) {
     if cfg.device_id.is_empty() {
         cfg.device_id = hex(&random(8));
     }
+    if cfg.secret.is_empty() {
+        cfg.secret = hex(&random(32));
+    }
     for f in cfg.folders.iter_mut().filter(|f| f.id.is_empty()) {
         f.id = hex(&sha(&format!("foldersync id {}", f.code)))[..24].to_string();
         f.key = hex(&sha(&format!("foldersync key {}", f.code)));
@@ -345,12 +363,22 @@ pub fn init(data: PathBuf, port: u16, disc_port: u16, disc_send: Vec<u16>) {
             .unwrap_or_else(|| "Laptop".into());
     }
     write_json(&data.join("config.json"), &cfg);
-    let _ = APP.set(App { data, port, disc_port, disc_send, cfg: Mutex::new(cfg), folders: Default::default(), peers: Default::default(), pairing: Default::default(), handle: Default::default() });
+    let _ = APP.set(App {
+        data,
+        port,
+        disc_port,
+        disc_send,
+        cfg: Mutex::new(cfg),
+        folders: Default::default(),
+        peers: Default::default(),
+        pairing: Default::default(),
+        handle: Default::default(),
+    });
 }
 
 impl App {
     pub fn cfg(&self) -> MutexGuard<'_, Config> {
-        self.cfg.lock().unwrap()
+        self.cfg.lk()
     }
 
     pub fn save(&self, c: &Config) {
@@ -362,11 +390,11 @@ impl App {
     }
 
     pub fn folder(&self, id: &str) -> Option<Arc<Folder>> {
-        self.folders.read().unwrap().iter().find(|f| f.id == id).cloned()
+        self.folders.read().unwrap_or_else(|e| e.into_inner()).iter().find(|f| f.id == id).cloned()
     }
 
     pub fn all(&self) -> Vec<Arc<Folder>> {
-        self.folders.read().unwrap().clone()
+        self.folders.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Starts keeping a folder: its index, the thread that syncs it and the one that follows its repository.
@@ -385,6 +413,7 @@ impl App {
             git: Default::default(),
             git_busy: Default::default(),
             gone: Default::default(),
+            board_cache: Default::default(),
             hist_file: dir.join(format!("{}.history.jsonl", fc.id)),
             kept_dir: dir.join(format!("{}.kept", fc.id)),
             ix_file,
@@ -393,14 +422,14 @@ impl App {
         if let Ok(text) = fs::read_to_string(&f.hist_file) {
             let lines: Vec<&str> = text.lines().collect();
             let from = lines.len().saturating_sub(HISTORY);
-            *f.act.lock().unwrap() = lines[from..].iter().rev().filter_map(|l| serde_json::from_str(l).ok()).collect();
+            *f.act.lk() = lines[from..].iter().rev().filter_map(|l| serde_json::from_str(l).ok()).collect();
             if from > HISTORY {
                 let _ = fs::write(&f.hist_file, lines[from..].join("\n") + "\n");
             }
         }
         f.prune_kept();
         let _ = fs::remove_dir_all(f.root.join(crate::sync::SCRATCH));
-        self.folders.write().unwrap().push(f.clone());
+        self.folders.write().unwrap_or_else(|e| e.into_inner()).push(f.clone());
         let g = f.clone();
         std::thread::spawn(move || crate::sync::run(f));
         std::thread::spawn(move || crate::git::run(g));
@@ -411,15 +440,19 @@ impl App {
     pub fn rekey(&self, id: &str, key: Option<String>) -> bool {
         let mut c = self.cfg();
         let Some(fc) = c.folders.iter_mut().find(|f| f.id == id) else { return false };
+        // A fresh key for everyone to join with again: keys left for single laptops are void.
+        if key.is_none() {
+            fc.rekeys.clear();
+        }
         fc.key = key.unwrap_or_else(|| hex(&random(32)));
         let fc = fc.clone();
         self.save(&c);
         drop(c);
         {
-            let mut v = self.folders.write().unwrap();
+            let mut v = self.folders.write().unwrap_or_else(|e| e.into_inner());
             v.iter().filter(|f| f.id == id).for_each(|f| {
                 f.gone.store(true, Relaxed);
-                f.save(&mut f.idx.lock().unwrap());
+                f.save(&mut f.idx.lk());
             });
             v.retain(|f| f.id != id);
         }
@@ -428,8 +461,37 @@ impl App {
         true
     }
 
+    /// Removes one laptop from a folder: the folder gets a new key, left here for each laptop that
+    /// stays (readable by it alone), and the removed one is turned away from now on.
+    pub fn remove_laptop(&self, id: &str, dev: &str) -> Result<String, String> {
+        let f = self.folder(id).ok_or("No such folder")?;
+        let members = f.idx.lk().members.clone();
+        if !members.contains_key(dev) {
+            return Err("That laptop is not in this folder".into());
+        }
+        let mut removed = self.cfg().folders.iter().find(|x| x.id == id).map(|x| x.removed.clone()).unwrap_or_default();
+        if !removed.iter().any(|r| r == dev) {
+            removed.push(dev.to_string());
+        }
+        let key = hex(&random(32));
+        let rekeys: HashMap<String, String> = members
+            .iter()
+            .filter(|(m, _)| !removed.contains(m))
+            .filter_map(|(m, p)| Some((m.clone(), crate::pair::wrap_for(&key, p)?)))
+            .collect();
+        let staying = rekeys.len();
+        {
+            let mut c = self.cfg();
+            let fc = c.folders.iter_mut().find(|x| x.id == id).ok_or("No such folder")?;
+            (fc.removed, fc.rekeys) = (removed, rekeys);
+            self.save(&c);
+        }
+        self.rekey(id, Some(key));
+        Ok(format!("Removed. {} other laptop{} get the new key by themselves.", staying, if staying == 1 { "" } else { "s" }))
+    }
+
     pub fn close_folder(&self, id: &str) {
-        let mut v = self.folders.write().unwrap();
+        let mut v = self.folders.write().unwrap_or_else(|e| e.into_inner());
         v.iter().filter(|f| f.id == id).for_each(|f| f.gone.store(true, Relaxed));
         v.retain(|f| f.id != id);
         let dir = self.data.join("folders");
@@ -466,7 +528,7 @@ impl App {
     pub fn handles(&self) -> HashMap<String, String> {
         let c = self.cfg();
         let mut m: HashMap<String, String> = c.handles.iter().filter_map(|(id, h)| Some((c.names.get(id)?.clone(), h.clone()))).collect();
-        let mine = self.handle.lock().unwrap().clone();
+        let mine = self.handle.lk().clone();
         if !mine.is_empty() {
             m.insert(c.device_name.clone(), mine);
         }

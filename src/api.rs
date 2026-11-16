@@ -1,6 +1,7 @@
 //! What the server answers: the app's own window (from this laptop only), and other laptops (only
 //! with requests signed with the folder's code). Also the window itself and the folder picker.
 
+use crate::Lk;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -15,7 +16,9 @@ pub fn handle(req: &Req) -> Resp {
         return peer(req, rest);
     }
     let host = req.header("Host");
-    if !req.remote.ip().is_loopback() || ![format!("127.0.0.1:{}", app().port), format!("localhost:{}", app().port)].iter().any(|h| h == host) {
+    if !req.remote.ip().is_loopback()
+        || ![format!("127.0.0.1:{}", app().port), format!("localhost:{}", app().port)].iter().any(|h| h == host)
+    {
         return Resp::err(403, "only this laptop's own window");
     }
     if req.method == "POST" && req.header("X-FS") != "1" {
@@ -49,7 +52,9 @@ pub fn handle(req: &Req) -> Resp {
         ("POST", "/api/pick") => {
             return pick_folder(&s("title")).map_or_else(|e| Resp::err(500, e), |p| Resp::Json(200, json!({"path": p})))
         }
-        ("POST", "/api/open-url") if ["https://github.com/", "https://git-scm.com/", "https://cli.github.com/"].iter().any(|p| s("url").starts_with(p)) => {
+        ("POST", "/api/open-url")
+            if ["https://github.com/", "https://git-scm.com/", "https://cli.github.com/"].iter().any(|p| s("url").starts_with(p)) =>
+        {
             let _ = open::that_detached(s("url"));
             return ok();
         }
@@ -76,7 +81,7 @@ pub fn handle(req: &Req) -> Resp {
         ("POST", "/api/quit") => {
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(300));
-                app().all().iter().for_each(|f| f.save(&mut f.idx.lock().unwrap()));
+                app().all().iter().for_each(|f| f.save(&mut f.idx.lk()));
                 std::process::exit(0)
             });
             return ok();
@@ -99,12 +104,13 @@ pub fn handle(req: &Req) -> Resp {
         "/api/file" => return Resp::Json(200, file(&f, req.q("path"))),
         "/api/raw" => {
             let (path, full) = (req.q("path"), folder_path(&f.root, req.q("path")));
-            let known = safe_path(path) && f.idx.lock().unwrap().entries.get(path).is_some_and(|e| !e.deleted && e.is_file());
+            let known = safe_path(path) && f.idx.lk().entries.get(path).is_some_and(|e| !e.deleted && e.is_file());
             return match image_type(path).filter(|_| known && full.is_file()) {
                 Some(t) => Resp::Raw(full, t),
                 None => Resp::err(404, "not a picture in this folder"),
             };
         }
+        "/api/folders/remove-laptop" => return done(app().remove_laptop(&f.id, &s("id"))),
         "/api/folders/rekey" => {
             app().rekey(&f.id, None);
             return ok();
@@ -118,14 +124,16 @@ pub fn handle(req: &Req) -> Resp {
             // Kept on screen, not only in a toast: it usually needs something done first.
             let r = git::connect(&f, &s("url"), true);
             if let Err(e) = &r {
-                f.git.lock().unwrap().error = e.clone();
+                f.git.lk().error = e.clone();
             }
             return done(r);
         }
         "/api/git/commit" => return done(git::commit(&f, &s("message"))),
         "/api/git/pull" => return done(git::pull(&f)),
         "/api/git/push" => return done(git::push(&f)),
-        "/api/git/identity" if !s("name").trim().is_empty() && s("email").contains('@') => return done(git::set_identity(&f, &s("name"), &s("email"))),
+        "/api/git/identity" if !s("name").trim().is_empty() && s("email").contains('@') => {
+            return done(git::set_identity(&f, &s("name"), &s("email")))
+        }
         "/api/git/identity" => return Resp::err(400, "A name and an email address"),
         _ => return Resp::err(404, "not found"),
     }
@@ -158,18 +166,29 @@ pub fn add_folder(mut fc: FolderCfg) -> Result<String, String> {
 
 fn folder_json(f: &Folder) -> Value {
     let (a, peers) = (app(), net::for_folder(&f.id));
-    let (files, bytes) = f.idx.lock().unwrap().files_and_bytes();
-    let g = f.git.lock().unwrap().clone();
+    let (files, bytes) = f.idx.lk().files_and_bytes();
+    let g = f.git.lk().clone();
     let me = a.me();
-    let activity: Vec<Value> = f.act.lock().unwrap().iter().take(60).map(|x| event_json(f, x, &me)).collect();
+    let activity: Vec<Value> = f.act.lk().iter().take(60).map(|x| event_json(f, x, &me)).collect();
     let working = working(f, &me);
-    let st = f.st.lock().unwrap();
-    let invite = pair::invite_for(&a.pairing.lock().unwrap(), &f.id).map(|i| json!({"code": i.code, "until": i.until}));
+    let removed = a.cfg().folders.iter().find(|x| x.id == f.id).map(|x| x.removed.clone()).unwrap_or_default();
+    let mut members: Vec<Value> = f
+        .idx
+        .lk()
+        .members
+        .keys()
+        .filter(|m| !removed.contains(m))
+        .map(|m| json!({"id": m, "name": a.name_of(m), "online": peers.iter().any(|p| p.id == *m)}))
+        .collect();
+    members.sort_by(|x, y| x["name"].as_str().cmp(&y["name"].as_str()));
+    let st = f.st.lk();
+    let invite = pair::invite_for(&a.pairing.lk(), &f.id).map(|i| json!({"code": i.code, "until": i.until}));
     let synced = st.pending == 0 && peers.iter().all(|p| st.synced_with.get(&p.id).is_some_and(|t| now_ms() - t < 8000));
     json!({
         "id": f.id, "name": f.name(), "path": f.root.display().to_string(), "invite": invite, "files": files, "bytes": bytes,
         "pending": st.pending, "current": st.current, "error": st.error, "synced": synced, "peers": peers.iter().map(|p| &p.name).collect::<Vec<_>>(),
         "git": {"repo": g.repo, "branch": g.branch}, "activity": activity, "working": working, "skipped": st.skipped, "unportable": st.unportable,
+        "members": members,
         "plain": peers.iter().filter(|p| st.plain.contains(&p.id)).map(|p| &p.name).collect::<Vec<_>>(),
     })
 }
@@ -187,16 +206,16 @@ fn working(f: &Folder, me: &str) -> Vec<Value> {
     let (a, now) = (app(), now_ms());
     let mut on: Vec<(String, String, &str, u64)> = Vec::new(); // path, laptop id, how, when
     {
-        let st = f.st.lock().unwrap();
+        let st = f.st.lk();
         on.extend(st.open.iter().map(|p| (p.clone(), me.to_string(), "open", now)));
         for (id, (paths, at)) in st.others_open.iter().filter(|(_, (_, at))| now.saturating_sub(*at) < 10_000) {
             on.extend(paths.iter().map(|p| (p.clone(), id.clone(), "open", *at)));
         }
     }
     // Their clock stamps their saves; how far it is from this one is known from talking to them.
-    let clock = f.st.lock().unwrap().clock.clone();
+    let clock = f.st.lk().clock.clone();
     let here = |e: &crate::store::Entry| (e.at as i64 - clock.get(&e.by).copied().unwrap_or(0)).max(0) as u64;
-    let ix = f.idx.lock().unwrap();
+    let ix = f.idx.lk();
     for (p, e) in ix.entries.iter().filter(|(p, e)| !e.deleted && e.is_file() && e.at > 0 && !p.starts_with(".githost/")) {
         let at = here(e).min(now);
         if now - at < 120_000 && !on.iter().any(|(q, id, ..)| q == p && *id == e.by) {
@@ -287,30 +306,49 @@ you are stuck. Say which files. Keep it to a few lines.
 
 fn board(f: &Folder) -> Value {
     let (a, me) = (app(), app().me());
-    let clock = f.st.lock().unwrap().clock.clone();
-    let mut found: Vec<(u64, String, String, bool)> = Vec::new(); // when, path, by, is a message
+    let clock = f.st.lk().clock.clone();
+    let mut found: Vec<(u64, String, String, bool, String)> = Vec::new(); // when, path, by, is a message, hash
     {
-        let ix = f.idx.lock().unwrap();
+        let ix = f.idx.lk();
         for (p, e) in ix.entries.range(".githost/".to_string()..).take_while(|(p, _)| p.starts_with(".githost/")) {
             let (msg, now) = (p.starts_with(BOARD), p.starts_with(NOW));
             if (msg || now) && !e.deleted && e.is_file() && e.size <= 64 * 1024 {
-                let at = if e.at > 0 { (e.at as i64 - clock.get(&e.by).copied().unwrap_or(0)).max(0) as u64 } else { e.mtime.max(0) as u64 };
-                found.push((at, p.clone(), e.by.clone(), msg));
+                let at =
+                    if e.at > 0 { (e.at as i64 - clock.get(&e.by).copied().unwrap_or(0)).max(0) as u64 } else { e.mtime.max(0) as u64 };
+                found.push((at, p.clone(), e.by.clone(), msg, e.hash.clone()));
             }
         }
     }
     found.sort();
-    let read = |p: &str| std::fs::read(folder_path(&f.root, p)).map(|b| String::from_utf8_lossy(&b[..b.len().min(8000)]).trim().to_string()).unwrap_or_default();
+    // A message is read from disk once, and again only when its content has changed.
+    let mut cache = f.board_cache.lk();
+    cache.retain(|p, _| found.iter().any(|x| x.1 == *p));
+    let mut read = |p: &str, hash: &str| match cache.get(p) {
+        Some((h, text)) if h == hash => text.clone(),
+        _ => {
+            let text = std::fs::read(folder_path(&f.root, p))
+                .map(|b| String::from_utf8_lossy(&b[..b.len().min(8000)]).trim().to_string())
+                .unwrap_or_default();
+            cache.insert(p.to_string(), (hash.to_string(), text.clone()));
+            text
+        }
+    };
     let total = found.iter().filter(|x| x.3).count();
-    let item = |(at, p, by, _): &(u64, String, String, bool)| json!({"at": at, "path": p, "who": a.name_of(by), "mine": *by == me, "text": read(p)});
-    let messages: Vec<Value> = found.iter().filter(|x| x.3).skip(total.saturating_sub(200)).map(item).filter(|m| m["text"] != "").collect();
-    let now: Vec<Value> = found.iter().filter(|x| !x.3).map(item).filter(|m| m["text"] != "").collect();
+    let mut item = |(at, p, by, _, hash): &(u64, String, String, bool, String)| json!({"at": at, "path": p, "who": a.name_of(by), "mine": *by == me, "text": read(p, hash)});
+    let messages: Vec<Value> =
+        found.iter().filter(|x| x.3).skip(total.saturating_sub(200)).map(&mut item).filter(|m| m["text"] != "").collect();
+    let now: Vec<Value> = found.iter().filter(|x| !x.3).map(&mut item).filter(|m| m["text"] != "").collect();
+    drop(cache);
     json!({"messages": messages, "now": now, "total": total, "rules": folder_path(&f.root, RULES_FILE).is_file(), "me_file": format!("{}{}.md", NOW, file_safe(&a.cfg().device_name))})
 }
 
 fn file_safe(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '-' }).collect();
-    if s.trim_matches(['.', '-']).is_empty() { "laptop".into() } else { s }
+    if s.trim_matches(['.', '-']).is_empty() {
+        "laptop".into()
+    } else {
+        s
+    }
 }
 
 /// A message from the window (a new file), or what this laptop is doing now (its one file).
@@ -341,7 +379,13 @@ fn board_setup(f: &Folder) -> Result<String, String> {
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let had = std::fs::read_to_string(folder_path(&f.root, name)).unwrap_or_default();
         if !had.contains("<!-- githost:begin -->") {
-            let gap = if had.is_empty() || had.ends_with("\n\n") { "" } else if had.ends_with('\n') { "\n" } else { "\n\n" };
+            let gap = if had.is_empty() || had.ends_with("\n\n") {
+                ""
+            } else if had.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
             w(name, &format!("{}{}{}", had, gap, POINTER))?;
         }
     }
@@ -369,8 +413,8 @@ fn image_type(path: &str) -> Option<&'static str> {
 /// changed it and when. Nothing is sent again while the index has not moved.
 fn tree(f: &Folder, seen: &str) -> Value {
     let a = app();
-    let clock = f.st.lock().unwrap().clock.clone();
-    let ix = f.idx.lock().unwrap();
+    let clock = f.st.lk().clock.clone();
+    let ix = f.idx.lk();
     if seen.parse() == Ok(ix.seq) {
         return json!({"seq": ix.seq, "same": true});
     }
@@ -389,8 +433,10 @@ fn tree(f: &Folder, seen: &str) -> Value {
 /// A file's text for the window (up to 1 MB of it), or what it is when it is not text.
 fn file(f: &Folder, path: &str) -> Value {
     let full = folder_path(&f.root, path);
-    let known = safe_path(path) && f.idx.lock().unwrap().entries.get(path).is_some_and(|e| !e.deleted && e.is_file());
-    let Some(md) = std::fs::metadata(&full).ok().filter(|m| known && m.is_file()) else { return json!({"error": "That file is not here now"}) };
+    let known = safe_path(path) && f.idx.lk().entries.get(path).is_some_and(|e| !e.deleted && e.is_file());
+    let Some(md) = std::fs::metadata(&full).ok().filter(|m| known && m.is_file()) else {
+        return json!({"error": "That file is not here now"});
+    };
     if image_type(path).is_some() {
         return json!({"size": md.len(), "image": true});
     }
@@ -412,7 +458,7 @@ fn file(f: &Folder, path: &str) -> Value {
 fn history(f: &Folder, path: &str) -> Value {
     let me = app().me();
     let under = format!("{}/", path);
-    let act = f.act.lock().unwrap();
+    let act = f.act.lk();
     let events: Vec<Value> = act
         .iter()
         .filter(|x| x.kind != "followed" && (path.is_empty() || x.path == path || x.path.starts_with(&under)))
@@ -431,7 +477,7 @@ fn restore(f: &Folder, path: &str, hash: &str) -> Result<String, String> {
     std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
     let tmp = scratch.join(format!("{}.restore", hash));
     std::fs::copy(&from, &tmp).map_err(|e| e.to_string())?;
-    let now = f.idx.lock().unwrap().entries.get(path).filter(|e| !e.deleted && e.is_file()).cloned();
+    let now = f.idx.lk().entries.get(path).filter(|e| !e.deleted && e.is_file()).cloned();
     let mut put_aside = String::new();
     if let Some(e) = now.filter(|e| full.is_file() && e.hash != hash) {
         if f.keep(&full, &e.hash) {
@@ -483,22 +529,50 @@ fn peer(req: &Req, rest: &str) -> Resp {
     if rest.starts_with("pair/") {
         return r.map_or_else(|e| Resp::err(403, e), |v| Resp::Json(200, v));
     }
-    let Some((f, what)) = rest.split_once('/').and_then(|(id, what)| Some((app().folder(id)?, what))) else { return Resp::err(404, "no such folder") };
+    let Some((f, what)) = rest.split_once('/').and_then(|(id, what)| Some((app().folder(id)?, what))) else {
+        return Resp::err(404, "no such folder");
+    };
+    // Asked without the folder's key, by a laptop that was just turned away: its new key, if one
+    // was left for it when another laptop was removed. Only its own secret opens it.
+    if what == "rekey" {
+        let c = app().cfg();
+        let left = c
+            .folders
+            .iter()
+            .find(|x| x.id == f.id)
+            .and_then(|fc| Some(json!({"wrapped": fc.rekeys.get(req.q("dev"))?, "removed": fc.removed})));
+        return left.map_or_else(|| Resp::err(404, "nothing for this laptop"), |v| Resp::Json(200, v));
+    }
     if !sync::verify(&f, req) {
         return Resp::err(403, "wrong code");
     }
+    // A removed laptop that signs with the folder's present key was let back in with a new code.
+    {
+        let (dev, mut c) = (req.header("X-FS-Device"), app().cfg());
+        if let Some(fc) = c.folders.iter_mut().find(|x| x.id == f.id).filter(|fc| fc.removed.iter().any(|r| r == dev)) {
+            fc.removed.retain(|r| r != dev);
+            app().save(&c);
+        }
+    }
     let git = git::for_peers(&f); // before the index is held, as it takes it too
-    let ix = f.idx.lock().unwrap();
+    let ix = f.idx.lk();
     let resp = match what {
         "changes" => {
             let entries = ix.changes_since(req.q("since").parse().unwrap_or(0));
-            let open = f.st.lock().unwrap().open.clone();
-            Resp::Json(200, json!({"seq": ix.seq, "entries": entries, "git": git, "open": open, "now": now_ms()}))
+            let open = f.st.lk().open.clone();
+            Resp::Json(
+                200,
+                json!({"seq": ix.seq, "entries": entries, "git": git, "open": open, "now": now_ms(), "pub": pair::device_pub()}),
+            )
         }
         "file" => {
             let (path, full) = (req.q("path"), folder_path(&f.root, req.q("path")));
             let ok = safe_path(path)
-                && ix.entries.get(path).zip(std::fs::metadata(&full).ok()).is_some_and(|(e, md)| !e.deleted && e.hash == req.q("hash") && md.len() == e.size && mtime(&md) == e.mtime);
+                && ix
+                    .entries
+                    .get(path)
+                    .zip(std::fs::metadata(&full).ok())
+                    .is_some_and(|(e, md)| !e.deleted && e.hash == req.q("hash") && md.len() == e.size && mtime(&md) == e.mtime);
             if ok {
                 Resp::File(full)
             } else {
@@ -526,9 +600,20 @@ pub fn open_window(port: u16) {
     // Linux: any Chromium-based browser on PATH (they all take --app); otherwise the default browser.
     #[cfg(all(unix, not(target_os = "macos")))]
     found.extend(
-        ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable", "brave", "brave-browser", "vivaldi", "vivaldi-stable"]
-            .iter()
-            .filter_map(|n| on_path(n)),
+        [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "brave",
+            "brave-browser",
+            "vivaldi",
+            "vivaldi-stable",
+        ]
+        .iter()
+        .filter_map(|n| on_path(n)),
     );
     let spawned = found.into_iter().find(|p| p.is_file()).map(|b| {
         std::process::Command::new(b)

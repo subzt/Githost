@@ -391,7 +391,7 @@ function renderBoard(f) {
     const both = claims.filter(o => o.who !== n.who).flatMap(o => o.files.filter(x => n.files.includes(x)).map(x => `${base(x)} (${label(o.who)} too)`));
     return `<div class="nowc ${both.length ? 'clash' : ''}"><div class="h">${av(n.who, 'sm')}<span class="ell">${esc(n.mine ? 'You' : label(n.who))}</span><span class="w">${ago(n.at)}</span></div><pre>${esc(n.text)}</pre>${both.length ? `<div class="cl">Same file: ${esc(both.join(', '))}</div>` : ''}</div>`;
   }).join('');
-  const msgs = Bd.messages.map(m => `<div class="msg">${av(m.who, 'lg')}<div class="b"><div class="h"><b>${esc(m.mine ? 'You' : label(m.who))}</b>${ago(m.at)}</div><div class="md">${md(m.text, '')}</div></div></div>`).join('')
+  const msgs = Bd.messages.map(m => `<div class="msg">${av(m.who, 'lg')}<div class="b"><div class="h"><b>${esc(m.mine ? 'You' : label(m.who))}</b>${ago(m.at)}</div><div class="md">${md(m.text, '', true)}</div></div></div>`).join('')
     || '<div class="none" style="padding:18px 0">Nothing yet. Say what you are about to work on, so nobody else starts the same thing.</div>';
   const mine = Bd.now.find(n => n.mine)?.text || '';
   if (el.dataset.f !== f.id) {
@@ -428,13 +428,15 @@ const crumbs = (path, isFile) => {
   return `<div class="crumbs"><button data-go="">${esc(f.name)}</button>${parts.map((p, i) => `<span class="sep">/</span>${i === parts.length - 1 ? `<span class="cur">${esc(p)}</span>` : `<button data-go="${esc(parts.slice(0, i + 1).join('/'))}">${esc(p)}</button>`}`).join('')}${isFile ? '' : '<span class="sep">/</span>'}</div>`;
 };
 // Just enough Markdown for a README: headings, lists, code, quotes, tables, links and pictures.
-function md(src, dir) {
+function md(src, dir, noOutside) {
   const f = folder(), pic = u => /^https?:/.test(u) ? u : `/api/raw?f=${f.id}&path=${encodeURIComponent(((dir ? dir + '/' : '') + u).replace(/^\.\//, ''))}`;
+  // A picture from an outside address is shown as a link: loading it would tell that address who is reading.
+  const out = (u, label) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${label}</a>`;
   const inline = t => esc(t)
-    .replace(/&#60;img\s[^]*?src=&#34;([^&]+)&#34;[^]*?&#62;/g, (m, u) => { const w = /width=&#34;(\d+)&#34;/.exec(m); return `<img src="${pic(u)}"${w ? ` width="${w[1]}"` : ''}>`; })
+    .replace(/&#60;img\s[^]*?src=&#34;([^&]+)&#34;[^]*?&#62;/g, (m, u) => { if (noOutside && /^https?:/.test(u)) return out(u, 'picture'); const w = /width=&#34;(\d+)&#34;/.exec(m); return `<img src="${pic(u)}"${w ? ` width="${w[1]}"` : ''}>`; })
     .replace(/&#60;br\s*\/?&#62;/g, '<br>')
     .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, a, u) => `<img alt="${a}" src="${pic(u)}">`)
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, a, u) => noOutside && /^https?:/.test(u) ? out(u, a || 'picture') : `<img alt="${a}" src="${pic(u)}">`)
     .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/(^|[\s(])\*([^*\s][^*]*)\*/g, '$1<i>$2</i>');
@@ -791,7 +793,7 @@ function settingsSheet() {
 }
 function menu(anchor) {
   const f = folder(), r = anchor.getBoundingClientRect();
-  document.body.insertAdjacentHTML('beforeend', `<div class="menu" style="top:${r.bottom + 6}px;right:${Math.max(8, innerWidth - r.right)}px"><button data-do="open">Open folder</button><button data-do="history">History</button><button data-do="rekey">Reset access…</button><button data-do="invite">${f.invite ? 'Show the invite' : 'Invite'}</button><button data-m class="danger">Stop syncing this folder</button></div>`);
+  document.body.insertAdjacentHTML('beforeend', `<div class="menu" style="top:${r.bottom + 6}px;right:${Math.max(8, innerWidth - r.right)}px"><button data-do="open">Open folder</button><button data-do="history">History</button><button data-do="laptops">Laptops…</button><button data-do="invite">${f.invite ? 'Show the invite' : 'Invite'}</button><button data-m class="danger">Stop syncing this folder</button></div>`);
   const m = document.body.lastElementChild;
   setTimeout(() => document.addEventListener('click', () => m.remove(), { once: true }));
   $('[data-m]', m).onclick = () => sheet(`<h3>Stop syncing ${esc(f.name)}?</h3><p>The files stay on this laptop. Changes stop going to and coming from the others.</p>${buttons('Stop syncing', true)}`, (sh, close) => {
@@ -840,14 +842,19 @@ document.addEventListener('click', async e => {
     commit: async () => { if (await run('/api/git/commit', { message: $('#msg').value }) && $('#msg')) $('#msg').value = ''; },
     pull: () => run('/api/git/pull'), push: () => run('/api/git/push'), history: () => historySheet(''),
     src: () => { showSrc = !showSrc; render(); },
+    laptops: () => sheet(`<h3>Laptops in ${esc(f.name)}</h3><p>Removing a laptop gives the folder a new key. The laptops that stay get it by themselves the next time they talk to this one; the removed laptop keeps the files it has and gets nothing more.</p>
+      <div class="hist" style="margin-top:0">${(f.members || []).map(m => `<div class="hrow">${av(m.name, 'sm')}<div class="t"><b style="font-weight:600">${esc(label(m.name))}</b><div class="sub">${m.online ? 'Here now' : 'Not on the network now'}</div></div><button class="btn ghost" data-rmdev="${m.id}">Remove</button></div>`).join('') || '<div class="none">No other laptop has joined yet.</div>'}</div>
+      <div class="foot"><button class="link" style="margin-right:auto" data-do="rekey">Remove all of them…</button><button class="btn" data-close>Done</button></div>`, (sh, close, fail) => {
+        sh.querySelectorAll('[data-rmdev]').forEach(b => b.onclick = () => { b.disabled = true; api('/api/folders/remove-laptop', { f: f.id, id: b.dataset.rmdev }).then(r => { close(); toast(r.message); tick(); }, e => { b.disabled = false; fail(e); }); });
+      }),
     post: async () => { const t = $('#bsay'); if (!t.value.trim()) return; try { await api('/api/board/post', { f: sel, text: t.value }); t.value = ''; setTimeout(boardTick, 1300); } catch (err) { toast(err.message); } },
     mynow: () => sheet(`<h3>What you are doing now</h3><p>Shown to everyone at the top of the board, and read by their agents before they start. List the files you are on after <span class="mono">Files:</span> so nobody else touches them. Leave it empty when you are done.</p>
       <textarea class="field mono" id="nw" style="height:110px;margin:0" placeholder="Doing: login form validation&#10;Files: src/auth/login.ts, src/auth/login.test.ts">${esc(Bd?.now.find(n => n.mine)?.text || '')}</textarea>${buttons('Save', true)}`,
       (sh, close, fail) => $('#go', sh).onclick = () => api('/api/board/now', { f: sel, text: $('#nw', sh).value }).then(() => { close(); setTimeout(boardTick, 1300); }, fail)),
     agents: () => api('/api/board/setup', { f: sel }).then(r => { toast(r.message); setTimeout(boardTick, 1300); }, err => toast(err.message)),
     prompt: () => navigator.clipboard.writeText('This folder is shared live with other people and their coding agents through Githost. Before you change anything, read .githost/AGENTS.md and follow it: read the newest messages in .githost/board/ and the files in .githost/now/, write what you are about to do in your own file under .githost/now/, do not edit files another laptop lists there, post on the board when you start, finish or need something, and never run git commands that change files or history.').then(() => toast('Copied. Paste it as the first message to your agent.'), () => toast('Could not copy')),
-    rekey: () => sheet(`<h3>Reset who has access to ${esc(f.name)}?</h3><p>Every other laptop is shut out of this folder at once. Their files stay with them, and nothing more is exchanged until they join again with a new code from here. Use this when a laptop should no longer have the folder.</p>${buttons('Reset access', true)}`,
-      (sh, close, fail) => $('#go', sh).onclick = () => { $('#go', sh).disabled = true; api('/api/folders/rekey', { f: f.id }).then(() => { close(); toast('Access reset. Invite the laptops that should have it.'); tick(); }, fail); }),
+    rekey: () => (document.querySelectorAll('.shade').forEach(x => x.remove()), sheet(`<h3>Reset who has access to ${esc(f.name)}?</h3><p>Every other laptop is shut out of this folder at once. Their files stay with them, and nothing more is exchanged until they join again with a new code from here. Use this when a laptop should no longer have the folder.</p>${buttons('Reset access', true)}`,
+      (sh, close, fail) => $('#go', sh).onclick = () => { $('#go', sh).disabled = true; api('/api/folders/rekey', { f: f.id }).then(() => { close(); toast('Access reset. Invite the laptops that should have it.'); tick(); }, fail); })),
     fix: () => api('/api/setup/fix', { what: d.what }).then(setupTick, e => toast(e.message)),
     'setup-cancel': () => api('/api/setup/cancel', {}).then(setupTick),
     'copy-code': () => navigator.clipboard.writeText(U?.task?.code || '').then(() => toast('Copied'), () => toast('Select the code and copy it')),

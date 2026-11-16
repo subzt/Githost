@@ -7,6 +7,7 @@
 //! its copy beside the winner. The .gitignore and .syncignore files, at the top and in any folder
 //! below it, say what stays on each laptop, as they do for git.
 
+use crate::Lk;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
@@ -19,7 +20,8 @@ use crate::store::{app, order, safe_path, Entry, Folder, Order};
 use crate::{folder_path, hash_copy, hash_file, hex, hmac, log, mtime, now_ms, random, url_encode};
 
 pub const SCRATCH: &str = ".githost-tmp";
-const ALWAYS: &[&str] = &[".git", SCRATCH, ".foldersync-tmp", ".DS_Store", "Thumbs.db", "desktop.ini", "~$*", ".~lock.*#", ".*.swp", ".*.swo", ".#*"];
+const ALWAYS: &[&str] =
+    &[".git", SCRATCH, ".foldersync-tmp", ".DS_Store", "Thumbs.db", "desktop.ini", "~$*", ".~lock.*#", ".*.swp", ".*.swo", ".#*"];
 
 /// The file a program's lock file stands for, among the names in the same folder: Word and Excel
 /// keep "~$name" (the first two letters cut from a long name), LibreOffice ".~lock.name#", Vim
@@ -36,7 +38,9 @@ fn locked<'a>(lock: &str, names: &'a [String]) -> Option<&'a String> {
         return exact(n);
     }
     let rest = lock.strip_prefix("~$")?;
-    names.iter().find(|x| !x.starts_with("~$") && (x.as_str() == rest || (x.ends_with(rest) && x.chars().count() == rest.chars().count() + 2)))
+    names
+        .iter()
+        .find(|x| !x.starts_with("~$") && (x.as_str() == rest || (x.ends_with(rest) && x.chars().count() == rest.chars().count() + 2)))
 }
 
 /// One .gitignore line, with the folder its file is in: it holds only below that folder.
@@ -74,7 +78,7 @@ pub fn ignored(rules: &[Rule], rel: &str, is_dir: bool) -> bool {
         let below = if r.base.is_empty() { Some(rel) } else { rel.strip_prefix(r.base.as_str()).and_then(|s| s.strip_prefix('/')) };
         (is_dir || !r.dir_only) && below.is_some_and(|below| glob(r.pat.as_bytes(), (if r.anchored { below } else { base }).as_bytes()))
     };
-    rules.iter().filter(hit).last().is_some_and(|r| !r.negate)
+    rules.iter().rfind(hit).is_some_and(|r| !r.negate)
 }
 
 /// Whether a path, or any folder it is in, stays on each laptop.
@@ -119,20 +123,47 @@ pub fn glob(p: &[u8], s: &[u8]) -> bool {
 pub fn windows_ok(p: &str) -> bool {
     p.split('/').all(|part| {
         let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
-        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
         !reserved && !part.ends_with(['.', ' ']) && !part.chars().any(|c| c < ' ' || "<>:\"|?*".contains(c))
     })
 }
 
 pub fn run(f: Arc<Folder>) {
+    let mut rounds = 0u64;
     while !f.gone() {
-        scan(&f);
-        for p in net::for_folder(&f.id) {
-            if let Err(e) = pull(&f, &p) {
-                log!("{}: from {}: {}", f.name(), p.name, e);
+        let ok = crate::guarded(&f.name(), || {
+            scan(&f);
+            for p in net::for_folder(&f.id) {
+                if let Err(e) = pull(&f, &p) {
+                    log!("{}: from {}: {}", f.name(), p.name, e);
+                }
             }
-        }
-        std::thread::sleep(Duration::from_millis(1000));
+            // Every ten minutes or so: this laptop's own board messages older than 30 days go
+            // (the others take the deletion, and keep them aside 30 days more).
+            if rounds % 600 == 5 {
+                prune_board(&f);
+                f.prune_kept();
+            }
+        });
+        rounds += 1;
+        std::thread::sleep(Duration::from_millis(if ok { 1000 } else { 5000 }));
+    }
+}
+
+fn prune_board(f: &Folder) {
+    let (me, now) = (app().me(), now_ms());
+    let old: Vec<String> = f
+        .idx
+        .lk()
+        .entries
+        .range(".githost/board/".to_string()..)
+        .take_while(|(p, _)| p.starts_with(".githost/board/"))
+        .filter(|(_, e)| !e.deleted && e.by == me && e.at > 0 && now.saturating_sub(e.at) > 30 * 24 * 3600 * 1000)
+        .map(|(p, _)| p.clone())
+        .collect();
+    for p in old {
+        let _ = fs::remove_file(folder_path(&f.root, &p));
     }
 }
 
@@ -187,30 +218,40 @@ fn walk(root: &Path, rel: &str, rules: &mut Vec<Rule>, items: &mut Vec<Item>, un
 /// Notices changes made on this laptop.
 pub fn scan(f: &Folder) {
     if !f.root.is_dir() {
-        f.st.lock().unwrap().error = format!("{} is not there", f.root.display());
+        f.st.lk().error = format!("{} is not there", f.root.display());
         return;
     }
     let (mut rules, mut items, mut unreadable, mut open) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     walk(&f.root, "", &mut rules, &mut items, &mut unreadable, &mut open);
-    *f.rules.lock().unwrap() = rules.clone();
+    *f.rules.lk() = rules.clone();
     open.sort();
     open.dedup();
     {
-        let mut st = f.st.lock().unwrap();
+        let mut st = f.st.lk();
         st.open = open;
         st.unportable = items.iter().filter(|i| !windows_ok(&i.path)).take(20).map(|i| i.path.clone()).collect();
     }
     let me = app().me();
     // What looks changed, noted with the entry as it was; files are hashed outside the lock.
     let todo: Vec<_> = {
-        let ix = f.idx.lock().unwrap();
-        let same = |i: &Item, e: &Entry| !e.deleted && i.size == e.size && i.mtime == e.mtime && i.hash.as_ref().map_or(e.is_file(), |h| *h == e.hash);
-        items.iter().filter(|i| !ix.entries.get(&i.path).is_some_and(|e| same(i, e))).map(|i| (i, ix.entries.get(&i.path).map(|e| e.seq))).collect()
+        let ix = f.idx.lk();
+        let same = |i: &Item, e: &Entry| {
+            !e.deleted && i.size == e.size && i.mtime == e.mtime && i.hash.as_ref().map_or(e.is_file(), |h| *h == e.hash)
+        };
+        items
+            .iter()
+            .filter(|i| !ix.entries.get(&i.path).is_some_and(|e| same(i, e)))
+            .map(|i| (i, ix.entries.get(&i.path).map(|e| e.seq)))
+            .collect()
     };
-    let hashed: Vec<_> = todo.into_iter().filter_map(|(i, seq)| Some((i.hash.clone().or_else(|| hash_file(&folder_path(&f.root, &i.path)).ok())?, i, seq))).collect();
-    let mut ix = f.idx.lock().unwrap();
+    let hashed: Vec<_> = todo
+        .into_iter()
+        .filter_map(|(i, seq)| Some((i.hash.clone().or_else(|| hash_file(&folder_path(&f.root, &i.path)).ok())?, i, seq)))
+        .collect();
+    let mut ix = f.idx.lk();
     for (h, i, seq) in hashed {
-        let still = i.hash.is_some() || fs::metadata(folder_path(&f.root, &i.path)).is_ok_and(|md| md.len() == i.size && mtime(&md) == i.mtime);
+        let still =
+            i.hash.is_some() || fs::metadata(folder_path(&f.root, &i.path)).is_ok_and(|md| md.len() == i.size && mtime(&md) == i.mtime);
         if ix.entries.get(&i.path).map(|e| e.seq) != seq || !still {
             continue; // taken from another laptop while being hashed, or still being written
         }
@@ -239,7 +280,7 @@ pub fn scan(f: &Folder) {
     // A folder that suddenly looks empty (a drive unplugged) is taken as emptied only when it stays so.
     let live = ix.entries.values().filter(|e| !e.deleted).count();
     {
-        let mut st = f.st.lock().unwrap();
+        let mut st = f.st.lk();
         st.empty_scans = if items.is_empty() && live > 0 { st.empty_scans + 1 } else { 0 };
         if (1..4).contains(&st.empty_scans) {
             return;
@@ -252,12 +293,14 @@ pub fn scan(f: &Folder) {
     let missing: Vec<String> = ix
         .entries
         .iter()
-        .filter(|(p, e)| !e.deleted && !seen.contains(p.as_str()) && !unreadable.iter().any(|u| u.is_empty() || p.starts_with(&format!("{}/", u))))
+        .filter(|(p, e)| {
+            !e.deleted && !seen.contains(p.as_str()) && !unreadable.iter().any(|u| u.is_empty() || p.starts_with(&format!("{}/", u)))
+        })
         .map(|(p, _)| p.clone())
         .collect();
     // Gone at two looks in a row: a program that saves by moving the old file away and the new one
     // in leaves a moment with no file, which is not a deletion to tell the others about.
-    let before = std::mem::replace(&mut f.st.lock().unwrap().missing, missing.iter().cloned().collect());
+    let before = std::mem::replace(&mut f.st.lk().missing, missing.iter().cloned().collect());
     // Deepest first, so a folder's contents are gone on the others before the folder is.
     for p in missing.iter().rev().filter(|p| before.contains(*p)) {
         if fs::symlink_metadata(folder_path(&f.root, p)).is_err() && !ignored_path(&rules, p) {
@@ -273,7 +316,9 @@ pub fn scan(f: &Folder) {
 
 pub fn sign(f: &Folder, target: &str) -> Vec<(&'static str, String)> {
     let (me, t) = (app().me(), (now_ms() / 1000).to_string());
-    let mac = hmac(&f.key, &format!("fs1|{}|{}|{}", me, t, target));
+    // Asking for an encrypted reply is signed too: with the X-FS-Enc header taken off on the way,
+    // the signature no longer fits and the other laptop answers nothing at all.
+    let mac = hmac(&f.key, &format!("fs1|{}|{}|{}|enc", me, t, target));
     vec![("X-FS-Device", me), ("X-FS-Time", t), ("X-FS-Auth", mac)]
 }
 
@@ -281,45 +326,88 @@ pub fn sign(f: &Folder, target: &str) -> Vec<(&'static str, String)> {
 pub fn verify(f: &Folder, req: &Req) -> bool {
     let (dev, t, mac) = (req.header("X-FS-Device"), req.header("X-FS-Time"), req.header("X-FS-Auth"));
     let fresh = t.parse::<u64>().is_ok_and(|ts| (now_ms() / 1000).abs_diff(ts) < 300);
-    let want = hmac(&f.key, &format!("fs1|{}|{}|{}", dev, t, req.target));
-    fresh && crate::same(mac, &want)
+    let plain = hmac(&f.key, &format!("fs1|{}|{}|{}", dev, t, req.target));
+    let enc = hmac(&f.key, &format!("fs1|{}|{}|{}|enc", dev, t, req.target));
+    // Without the header only the old signature will do (laptops before 0.8, which cannot
+    // encrypt); with it, 0.8.0's unsuffixed one is still taken.
+    fresh
+        && match req.header("X-FS-Enc") {
+            "1" => crate::same(mac, &enc) || crate::same(mac, &plain),
+            _ => crate::same(mac, &plain),
+        }
 }
 
 fn pull(f: &Folder, p: &Peer) -> Result<(), String> {
-    let since = f.idx.lock().unwrap().since.get(&p.id).copied().unwrap_or(0);
+    let since = f.idx.lk().since.get(&p.id).copied().unwrap_or(0);
     let target = format!("/p/{}/changes?since={}", f.id, since);
     let asked = now_ms();
-    let r = net::request_sealed("GET", p.addr, &target, &sign(f, &target), Duration::from_secs(30), &f.enc_key()).map_err(|e| e.to_string())?;
+    let r =
+        net::request_sealed("GET", p.addr, &target, &sign(f, &target), Duration::from_secs(30), &f.enc_key()).map_err(|e| e.to_string())?;
     if r.status == 403 {
-        let mut st = f.st.lock().unwrap();
+        // Turned away: either a laptop was removed there and this one's new key is waiting, or
+        // this is the one removed.
+        if let Some(key) = new_key_from(f, p) {
+            log!("{}: {} has a new key for this laptop; taking it", f.name(), p.name);
+            app().rekey(&f.id, Some(key));
+            return Err("the folder's key changed".into());
+        }
+        let mut st = f.st.lk();
         st.synced_with.remove(&p.id);
-        st.error = format!("{} no longer lets this laptop in: the folder's access was reset there. Join again with a new code from it.", p.name);
+        st.error =
+            format!("{} no longer lets this laptop in: the folder's access was reset there. Join again with a new code from it.", p.name);
         return Err("shut out".into());
     }
+    // A laptop that has once answered encrypted is never again taken in the clear.
+    if !r.sealed && r.status == 200 && f.idx.lk().sealed.contains(&p.id) {
+        return Err("answered without encryption, which it has used before; not taken".into());
+    }
     match r.sealed {
-        true => f.st.lock().unwrap().plain.remove(&p.id),
-        false => f.st.lock().unwrap().plain.insert(p.id.clone()),
+        true => {
+            f.st.lk().plain.remove(&p.id);
+            let mut ix = f.idx.lk();
+            if ix.sealed.insert(p.id.clone()) {
+                ix.dirty = true;
+            }
+        }
+        false => drop(f.st.lk().plain.insert(p.id.clone())),
     };
     let v = r.json().map_err(|e| e.to_string())?;
+    if let Some(point) = v["pub"].as_str().filter(|x| x.len() == 64) {
+        let mut ix = f.idx.lk();
+        if ix.members.get(&p.id).map(String::as_str) != Some(point) {
+            ix.members.insert(p.id.clone(), point.to_string());
+            ix.dirty = true;
+        }
+    }
     if let Some(theirs) = v["now"].as_u64() {
-        f.st.lock().unwrap().clock.insert(p.id.clone(), theirs as i64 - ((asked + now_ms()) / 2) as i64);
+        f.st.lk().clock.insert(p.id.clone(), theirs as i64 - ((asked + now_ms()) / 2) as i64);
     }
     let seq = v["seq"].as_u64().ok_or("no changes in the answer")?;
     let mut upto = if seq < since { 0 } else { seq }; // below: its index started over, so take everything again
     crate::git::from_peer(f, p, &v["git"]);
-    let open: Vec<String> = v["open"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).filter(|x| safe_path(x)).take(200).map(String::from).collect();
-    f.st.lock().unwrap().others_open.insert(p.id.clone(), (open, now_ms()));
+    let open: Vec<String> = v["open"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str())
+        .filter(|x| safe_path(x))
+        .take(200)
+        .map(String::from)
+        .collect();
+    f.st.lk().others_open.insert(p.id.clone(), (open, now_ms()));
     let entries: Vec<(String, Entry)> = serde_json::from_value(v["entries"].clone()).unwrap_or_default();
-    let rules = f.rules.lock().unwrap().clone();
+    let rules = f.rules.lk().clone();
     let (mut pending, mut last_err) = (0, String::new());
     // On Windows, a name it cannot have, or one that differs from a file here only in capitals, is
     // left with the others and said in the window, instead of stopping everything after it.
     let fits = |path: &str| {
-        !cfg!(windows) || (windows_ok(path) && !f.idx.lock().unwrap().entries.iter().any(|(q, e)| !e.deleted && q != path && q.eq_ignore_ascii_case(path)))
+        !cfg!(windows)
+            || (windows_ok(path) && !f.idx.lk().entries.iter().any(|(q, e)| !e.deleted && q != path && q.eq_ignore_ascii_case(path)))
     };
-    let (ok, skipped): (Vec<_>, Vec<_>) = entries.iter().filter(|(p, _)| seq >= since && safe_path(p) && !ignored_path(&rules, p)).partition(|(p, e)| e.deleted || fits(p));
+    let (ok, skipped): (Vec<_>, Vec<_>) =
+        entries.iter().filter(|(p, _)| seq >= since && safe_path(p) && !ignored_path(&rules, p)).partition(|(p, e)| e.deleted || fits(p));
     {
-        let mut st = f.st.lock().unwrap();
+        let mut st = f.st.lk();
         st.skipped.retain(|s| !entries.iter().any(|(p, _)| p == s));
         st.skipped.extend(skipped.iter().map(|(p, _)| p.clone()));
         st.skipped.truncate(50);
@@ -329,12 +417,12 @@ fn pull(f: &Folder, p: &Peer) -> Result<(), String> {
             (pending, last_err, upto) = (pending + 1, format!("{}: {}", path, e), upto.min(re.seq.saturating_sub(1)));
         }
     }
-    let mut ix = f.idx.lock().unwrap();
+    let mut ix = f.idx.lk();
     if ix.since.insert(p.id.clone(), upto) != Some(upto) {
         ix.dirty = true;
     }
     f.save(&mut ix);
-    let mut st = f.st.lock().unwrap();
+    let mut st = f.st.lk();
     (st.pending, st.current) = (pending, String::new());
     if pending == 0 {
         st.synced_with.insert(p.id.clone(), now_ms());
@@ -346,6 +434,27 @@ fn pull(f: &Folder, p: &Peer) -> Result<(), String> {
         st.error = last_err;
     }
     Ok(())
+}
+
+/// The folder's new key, if the laptop that turned this one away left one for it. Only a laptop
+/// whose point was known here before is believed, and only this laptop's secret opens it.
+fn new_key_from(f: &Folder, p: &Peer) -> Option<String> {
+    let their_point = f.idx.lk().members.get(&p.id).cloned()?;
+    let target = format!("/p/{}/rekey?dev={}", f.id, app().me());
+    let r = net::request("GET", p.addr, &target, &[], Duration::from_secs(10)).ok().filter(|r| r.status == 200)?;
+    let v = r.json().ok()?;
+    let key = crate::pair::unwrap_from(v["wrapped"].as_str()?, &their_point)?;
+    if crate::unhex(&key).is_some_and(|k| k == f.key) {
+        return None; // the key this laptop already has: it is turned away for another reason
+    }
+    let removed: Vec<String> =
+        v["removed"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).filter(|x| *x != app().me()).collect();
+    let mut c = app().cfg();
+    if let Some(fc) = c.folders.iter_mut().find(|x| x.id == f.id) {
+        fc.removed = removed;
+        app().save(&c);
+    }
+    Some(key)
 }
 
 enum Act {
@@ -365,8 +474,20 @@ fn decide(l: Option<&Entry>, re: &Entry) -> Act {
         Order::After if re.deleted => Act::Delete,
         Order::After => Act::Fetch(false),
         // Changed apart: the other laptop keeps its own copy aside when this one wins.
-        Order::Apart if re.deleted != l.deleted => if re.deleted { Act::Nothing } else { Act::Fetch(false) },
-        Order::Apart => if (re.mtime, &re.by) > (l.mtime, &l.by) { Act::Fetch(true) } else { Act::Nothing },
+        Order::Apart if re.deleted != l.deleted => {
+            if re.deleted {
+                Act::Nothing
+            } else {
+                Act::Fetch(false)
+            }
+        }
+        Order::Apart => {
+            if (re.mtime, &re.by) > (l.mtime, &l.by) {
+                Act::Fetch(true)
+            } else {
+                Act::Nothing
+            }
+        }
     }
 }
 
@@ -379,7 +500,7 @@ fn unchanged_here(root: &Path, full: &Path, l: Option<&Entry>) -> bool {
             Some(t) => md.file_type().is_symlink() && link_target(root, full).as_deref() == Some(t),
             None => md.is_file() && md.len() == e.size && mtime(&md) == e.mtime,
         },
-        (md, l) => md.is_err() && l.map_or(true, |e| e.deleted),
+        (md, l) => md.is_err() && l.is_none_or(|e| e.deleted),
     }
 }
 
@@ -394,15 +515,22 @@ fn make_link(target: &str, at: &Path) -> io::Result<()> {
         // Windows has file links and folder links; a link to nothing yet is made a file link.
         let dest = at.parent().and_then(|d| d.join(target).canonicalize().ok()).filter(|t| t.is_dir());
         let target = target.replace('/', "\\");
-        let r = if dest.is_some() { std::os::windows::fs::symlink_dir(&target, at) } else { std::os::windows::fs::symlink_file(&target, at) };
+        let r =
+            if dest.is_some() { std::os::windows::fs::symlink_dir(&target, at) } else { std::os::windows::fs::symlink_file(&target, at) };
         match (r, dest) {
             // Without Developer Mode a folder link can still be a junction, which takes the full path.
             (Err(e), Some(dest)) if e.raw_os_error() == Some(1314) => {
                 let dest = dest.to_string_lossy().trim_start_matches(r"\\?\").to_string();
                 let made = crate::quiet("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(dest).stdout(std::process::Stdio::null()).status();
-                if made.is_ok_and(|s| s.success()) { Ok(()) } else { Err(io::Error::other("cannot make the folder link here")) }
+                if made.is_ok_and(|s| s.success()) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("cannot make the folder link here"))
+                }
             }
-            (Err(e), _) if e.raw_os_error() == Some(1314) => Err(io::Error::other("Windows makes links to files only in Developer Mode (Settings, System, For developers)")),
+            (Err(e), _) if e.raw_os_error() == Some(1314) => {
+                Err(io::Error::other("Windows makes links to files only in Developer Mode (Settings, System, For developers)"))
+            }
             (r, _) => r,
         }
     }
@@ -422,16 +550,18 @@ fn step(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<(), String> {
         log!("{}: {} is inside a link here; left alone", f.name(), path);
         return Ok(());
     }
-    let l = f.idx.lock().unwrap().entries.get(path).cloned();
+    let l = f.idx.lk().entries.get(path).cloned();
     let act = decide(l.as_ref(), re);
     let tmp = match act {
         Act::Nothing => return Ok(()),
         Act::Fetch(_) if re.is_file() => Some(fetch(f, p, path, re)?),
         _ => None,
     };
-    let mut ix = f.idx.lock().unwrap();
+    let mut ix = f.idx.lk();
     let busy = "changed here too; looking again";
-    if ix.entries.get(path).map(|e| e.seq) != l.as_ref().map(|e| e.seq) || (matches!(act, Act::Delete | Act::Fetch(_)) && !unchanged_here(&f.root, &full, l.as_ref())) {
+    if ix.entries.get(path).map(|e| e.seq) != l.as_ref().map(|e| e.seq)
+        || (matches!(act, Act::Delete | Act::Fetch(_)) && !unchanged_here(&f.root, &full, l.as_ref()))
+    {
         let _ = tmp.map(fs::remove_file);
         return Err(busy.into());
     }
@@ -494,7 +624,8 @@ fn step(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<(), String> {
             if let Err(e) = put() {
                 let _ = tmp.map(fs::remove_file);
                 if let Some(old) = old.filter(|_| kept) {
-                    let _ = fs::rename(f.kept_dir.join(&old.hash), &full).or_else(|_| fs::copy(f.kept_dir.join(&old.hash), &full).map(|_| ()));
+                    let _ =
+                        fs::rename(f.kept_dir.join(&old.hash), &full).or_else(|_| fs::copy(f.kept_dir.join(&old.hash), &full).map(|_| ()));
                 }
                 return Err(format!("cannot write (open in another program?): {}", e));
             }
@@ -537,9 +668,15 @@ fn fetch(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<PathBuf, String
         #[cfg(windows)]
         let _ = crate::quiet("attrib").arg("+h").arg(&scratch).status();
     }
-    f.st.lock().unwrap().current = path.to_string();
+    f.st.lk().current = path.to_string();
     let tmp = scratch.join(format!("{}.part", hex(&random(8))));
-    let local = f.idx.lock().unwrap().entries.iter().find(|(q, e)| !e.deleted && e.hash == re.hash && *q != path && unchanged_here(&f.root, &folder_path(&f.root, q), Some(e))).map(|(q, _)| folder_path(&f.root, q));
+    let local = f
+        .idx
+        .lk()
+        .entries
+        .iter()
+        .find(|(q, e)| !e.deleted && e.hash == re.hash && *q != path && unchanged_here(&f.root, &folder_path(&f.root, q), Some(e)))
+        .map(|(q, _)| folder_path(&f.root, q));
     let got = File::create(&tmp).and_then(|mut out| match &local {
         Some(src) => hash_copy(&mut File::open(src)?, Some(&mut out), None),
         None => {
@@ -548,11 +685,18 @@ fn fetch(f: &Folder, p: &Peer, path: &str, re: &Entry) -> Result<PathBuf, String
             if r.status != 200 {
                 return Err(io::Error::other(format!("{} does not have this version now", p.name)));
             }
+            if !r.sealed && f.idx.lk().sealed.contains(&p.id) {
+                return Err(io::Error::other("sent without encryption; not taken"));
+            }
             hash_copy(&mut { r.body }, Some(&mut out), r.len)
         }
     });
     let res = match got {
-        Ok(h) if h == re.hash => File::options().write(true).open(&tmp).and_then(|t| t.set_modified(UNIX_EPOCH + Duration::from_millis(re.mtime.max(0) as u64))).map_err(|e| e.to_string()),
+        Ok(h) if h == re.hash => File::options()
+            .write(true)
+            .open(&tmp)
+            .and_then(|t| t.set_modified(UNIX_EPOCH + Duration::from_millis(re.mtime.max(0) as u64)))
+            .map_err(|e| e.to_string()),
         Ok(_) => Err("changed while it was sent; again".into()),
         Err(e) => Err(e.to_string()),
     };
@@ -563,7 +707,10 @@ fn conflict_name(full: &Path, me: &str) -> PathBuf {
     let stem = full.file_stem().unwrap_or_default().to_string_lossy();
     let ext = full.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let who: String = me.chars().filter(|c| !"\\/:*?\"<>|".contains(*c)).collect();
-    (1..).map(|n| full.with_file_name(format!("{} ({}'s copy{}){}", stem, who, if n == 1 { String::new() } else { format!(" {}", n) }, ext))).find(|c| !c.exists()).unwrap()
+    (1..)
+        .map(|n| full.with_file_name(format!("{} ({}'s copy{}){}", stem, who, if n == 1 { String::new() } else { format!(" {}", n) }, ext)))
+        .find(|c| !c.exists())
+        .unwrap()
 }
 
 #[cfg(test)]

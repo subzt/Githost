@@ -4,6 +4,7 @@
 //! on Linux, UAC on Windows) only where it has to. Signing in is GitHub's own device flow through
 //! `gh`: the window shows the code and opens github.com/login/device.
 
+use crate::Lk;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -52,7 +53,11 @@ fn find(name: &str) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn known_places(name: &str) -> Vec<PathBuf> {
-    let rel: &[&str] = if name == "git" { &[r"Git\cmd\git.exe", r"Programs\Git\cmd\git.exe"] } else { &[r"GitHub CLI\gh.exe", r"Programs\GitHub CLI\gh.exe"] };
+    let rel: &[&str] = if name == "git" {
+        &[r"Git\cmd\git.exe", r"Programs\Git\cmd\git.exe"]
+    } else {
+        &[r"GitHub CLI\gh.exe", r"Programs\GitHub CLI\gh.exe"]
+    };
     ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"]
         .iter()
         .filter_map(|v| std::env::var(v).ok())
@@ -91,13 +96,23 @@ fn gh_login() -> Option<String> {
 fn check_tools() -> Value {
     let git = find("git").is_some() && output(git_cmd().arg("--version")).is_some_and(|(ok, _)| ok);
     let gh = find("gh").is_some();
-    let helpers = if git { output(git_cmd().args(["config", "--get-regexp", "^credential"])).map(|(_, t)| t).unwrap_or_default() } else { String::new() };
+    let helpers = if git {
+        output(git_cmd().args(["config", "--get-regexp", "^credential"])).map(|(_, t)| t).unwrap_or_default()
+    } else {
+        String::new()
+    };
     let gh_helper = helpers.contains("auth git-credential");
     // Git Credential Manager (part of Git for Windows) signs in by itself on the first push.
     let manager = helpers.lines().any(|l| l.split_whitespace().nth(1).is_some_and(|h| h.contains("manager")));
     let login = if gh { gh_login() } else { None };
     let github = git && (manager || (login.is_some() && gh_helper));
-    let os = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
+    let os = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
     json!({"os": os, "git": git, "gh": gh, "login": login.unwrap_or_default(), "github": github, "manager": manager, "gh_helper": gh_helper, "autostart": autostart()})
 }
 
@@ -108,7 +123,12 @@ fn check_firewall() -> Value {
     if std::fs::read_to_string("/etc/ufw/ufw.conf").is_ok_and(|c| c.lines().any(|l| l.trim() == "ENABLED=yes")) {
         let Ok(rules) = std::fs::read_to_string("/etc/ufw/user.rules") else { return json!({"kind": "ufw", "ok": null}) };
         let has = |proto: &str, port: u16| {
-            rules.lines().any(|l| l.starts_with("-A ufw-user-input") && l.contains(&format!("-p {} ", proto)) && l.contains(&format!("--dport {} ", port)) && l.contains("ACCEPT"))
+            rules.lines().any(|l| {
+                l.starts_with("-A ufw-user-input")
+                    && l.contains(&format!("-p {} ", proto))
+                    && l.contains(&format!("--dport {} ", port))
+                    && l.contains("ACCEPT")
+            })
         };
         return json!({"kind": "ufw", "ok": has("tcp", tcp) && has("udp", udp)});
     }
@@ -153,7 +173,8 @@ fn check_firewall() -> Value {
     let rules: Vec<(String, String)> = list("rules").iter().map(|r| (s(&r["a"]), s(&r["p"]))).collect();
     let covers = |profile: &str, cat: &str| profile == "Any" || profile.split(", ").any(|p| p == cat);
     let ok = list("nets").iter().map(|n| if s(n) == "DomainAuthenticated" { "Domain".to_string() } else { s(n) }).all(|cat| {
-        off.contains(&cat) || (rules.iter().any(|(a, p)| a == "Allow" && covers(p, &cat)) && !rules.iter().any(|(a, p)| a == "Block" && covers(p, &cat)))
+        off.contains(&cat)
+            || (rules.iter().any(|(a, p)| a == "Allow" && covers(p, &cat)) && !rules.iter().any(|(a, p)| a == "Block" && covers(p, &cat)))
     });
     json!({"kind": "windows", "ok": ok})
 }
@@ -165,17 +186,17 @@ fn check_firewall() -> Value {
 
 /// Looks again now (after a fix), and every few seconds from start (the firewall less often).
 pub fn refresh() {
-    *STATUS.lock().unwrap() = Some(check_tools());
+    *STATUS.lk() = Some(check_tools());
 }
 
 fn refresh_firewall() {
-    *FIREWALL.lock().unwrap() = Some(check_firewall());
+    *FIREWALL.lk() = Some(check_firewall());
 }
 
 pub fn start() {
     std::thread::spawn(|| {
-        for n in 0u64.. {
-            if !TASK.lock().unwrap().as_ref().is_some_and(|t| t.running) {
+        for n in 0..u64::MAX {
+            if !TASK.lk().as_ref().is_some_and(|t| t.running) {
                 refresh();
                 if n % 6 == 0 {
                     refresh_firewall();
@@ -189,7 +210,9 @@ pub fn start() {
 /// Starting with the laptop, without a window: a desktop entry on Linux, a Run key on Windows.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn autostart_file() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("autostart/githost.desktop"))
 }
 
@@ -210,7 +233,6 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     std::fs::write(&file, entry).map_err(|e| e.to_string())
 }
 
-
 #[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -223,7 +245,17 @@ pub fn autostart() -> bool {
 pub fn set_autostart(on: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let r = match on {
-        true => output(quiet("reg").args(["add", RUN_KEY, "/v", "Githost", "/t", "REG_SZ", "/d", &format!("\"{}\" --no-window", exe.display()), "/f"])),
+        true => output(quiet("reg").args([
+            "add",
+            RUN_KEY,
+            "/v",
+            "Githost",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &format!("\"{}\" --no-window", exe.display()),
+            "/f",
+        ])),
         false => output(quiet("reg").args(["delete", RUN_KEY, "/v", "Githost", "/f"])),
     };
     match r {
@@ -252,17 +284,18 @@ pub fn set_autostart_now(on: bool) -> Result<(), String> {
 }
 
 pub fn state() -> Value {
-    let mut v = STATUS.lock().unwrap().clone().unwrap_or(json!({"checking": true}));
+    let mut v = STATUS.lk().clone().unwrap_or(json!({"checking": true}));
 
-    v["firewall"] = FIREWALL.lock().unwrap().clone().unwrap_or(json!({"kind": "", "ok": null}));
-    v["task"] = TASK.lock().unwrap().as_ref().map_or(Value::Null, |t| {
-        json!({"what": t.what, "running": t.running, "error": t.error, "message": t.message, "code": t.code, "at": t.at})
-    });
+    v["firewall"] = FIREWALL.lk().clone().unwrap_or(json!({"kind": "", "ok": null}));
+    v["task"] = TASK.lk().as_ref().map_or(
+        Value::Null,
+        |t| json!({"what": t.what, "running": t.running, "error": t.error, "message": t.message, "code": t.code, "at": t.at}),
+    );
     v
 }
 
 fn say(message: &str) {
-    if let Some(t) = TASK.lock().unwrap().as_mut() {
+    if let Some(t) = TASK.lk().as_mut() {
         t.message = message.to_string();
     }
 }
@@ -275,7 +308,7 @@ pub fn fix(what: &str) -> Result<String, String> {
         _ => return Err("Nothing to set up by that name".into()),
     };
     {
-        let mut t = TASK.lock().unwrap();
+        let mut t = TASK.lk();
         if t.as_ref().is_some_and(|t| t.running) {
             return Err("Already setting something up; wait for it to finish".into());
         }
@@ -288,7 +321,7 @@ pub fn fix(what: &str) -> Result<String, String> {
         if let Err(e) = &r {
             log!("setup {}: {}", what_of(), e);
         }
-        if let Some(t) = TASK.lock().unwrap().as_mut() {
+        if let Some(t) = TASK.lk().as_mut() {
             let cancelled = r.as_ref().is_err_and(|e| e == CANCELLED);
             (t.running, t.error, t.code, t.at) = (false, r.is_err() && !cancelled, String::new(), now_ms());
             t.message = r.unwrap_or_else(|e| e);
@@ -298,11 +331,11 @@ pub fn fix(what: &str) -> Result<String, String> {
 }
 
 fn what_of() -> String {
-    TASK.lock().unwrap().as_ref().map(|t| t.what.clone()).unwrap_or_default()
+    TASK.lk().as_ref().map(|t| t.what.clone()).unwrap_or_default()
 }
 
 pub fn cancel() {
-    if let Some(mut c) = SIGNIN.lock().unwrap().take() {
+    if let Some(mut c) = SIGNIN.lk().take() {
         let _ = c.kill();
         let _ = c.wait();
     }
@@ -344,7 +377,9 @@ fn identity_from_gh() {
     if !name.is_empty() && !email.is_empty() || find("gh").is_none() {
         return;
     }
-    let Some((true, t)) = output(quiet(&program("gh")).args(["api", "user", "--jq", r#""\(.id)\t\(.login)\t\(.name // "")""#])) else { return };
+    let Some((true, t)) = output(quiet(&program("gh")).args(["api", "user", "--jq", r#""\(.id)\t\(.login)\t\(.name // "")""#])) else {
+        return;
+    };
     let mut p = t.trim().split('\t');
     let (Some(id), Some(login)) = (p.next(), p.next()) else { return };
     let full = p.next().filter(|n| !n.trim().is_empty()).unwrap_or(login);
@@ -361,15 +396,18 @@ fn identity_from_gh() {
 fn signin() -> Result<(), String> {
     say("Asking GitHub for a sign-in code…");
     let mut c = quiet(&program("gh"));
-    c.args(["auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    c.args(["auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| format!("GitHub CLI did not start ({})", e))?;
     let err = child.stderr.take().expect("piped");
-    *SIGNIN.lock().unwrap() = Some(child);
+    *SIGNIN.lk() = Some(child);
     let reader = std::thread::spawn(move || {
         let mut all = String::new();
         for line in BufReader::new(err).lines().map_while(Result::ok) {
             if let Some(code) = line.split_once("one-time code: ").map(|(_, r)| r.trim().to_string()).filter(|c| c.len() >= 8) {
-                if let Some(t) = TASK.lock().unwrap().as_mut() {
+                if let Some(t) = TASK.lk().as_mut() {
                     (t.code, t.message) = (code, "Enter this code on GitHub, then approve".into());
                 }
                 let _ = open::that_detached(DEVICE_PAGE);
@@ -380,7 +418,7 @@ fn signin() -> Result<(), String> {
         all
     });
     let status = loop {
-        let mut slot = SIGNIN.lock().unwrap();
+        let mut slot = SIGNIN.lk();
         let Some(child) = slot.as_mut() else { break None };
         match child.try_wait() {
             Ok(Some(s)) => {
@@ -402,7 +440,7 @@ fn signin() -> Result<(), String> {
 }
 
 fn last_line(t: &str) -> String {
-    t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains("clipboard")).last().unwrap_or("no reason given").to_string()
+    t.lines().map(str::trim).rfind(|l| !l.is_empty() && !l.contains("clipboard")).unwrap_or("no reason given").to_string()
 }
 
 /// Installs git or gh with the system's own package manager.
@@ -415,7 +453,10 @@ fn install(tool: &str) -> Result<(), String> {
         ("zypper", "zypper --non-interactive install", "git", "gh"),
     ];
     let Some((_, cmd, g, h)) = managers.iter().find(|m| Path::new("/usr/bin").join(m.0).is_file()) else {
-        return Err(format!("Install {} with your system's package manager, then try again", if tool == "git" { "git" } else { "GitHub CLI (gh)" }));
+        return Err(format!(
+            "Install {} with your system's package manager, then try again",
+            if tool == "git" { "git" } else { "GitHub CLI (gh)" }
+        ));
     };
     as_admin(&format!("{} {}", cmd, if tool == "git" { g } else { h }))?;
     find(tool).map(|_| ()).ok_or_else(|| format!("{} was not installed", tool))
@@ -423,7 +464,9 @@ fn install(tool: &str) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn install(tool: &str) -> Result<(), String> {
-    let Some(brew) = known_places("brew").into_iter().find(|p| p.is_file()) else { return Err(format!("Install {} with Homebrew, then try again", tool)) };
+    let Some(brew) = known_places("brew").into_iter().find(|p| p.is_file()) else {
+        return Err(format!("Install {} with Homebrew, then try again", tool));
+    };
     let _ = output(quiet(&brew.to_string_lossy()).args(["install", tool]));
     find(tool).map(|_| ()).ok_or_else(|| format!("{} was not installed", tool))
 }
@@ -432,7 +475,16 @@ fn install(tool: &str) -> Result<(), String> {
 #[cfg(windows)]
 fn install(tool: &str) -> Result<(), String> {
     let (id, page) = if tool == "git" { ("Git.Git", "https://git-scm.com/download/win") } else { ("GitHub.cli", "https://cli.github.com") };
-    let r = output(quiet("winget").args(["install", "--id", id, "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"]));
+    let r = output(quiet("winget").args([
+        "install",
+        "--id",
+        id,
+        "-e",
+        "--silent",
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+        "--disable-interactivity",
+    ]));
     if r.is_none() {
         let _ = open::that_detached(page);
         return Err(format!("This Windows has no winget to install {} with; its download page is open, so install it from there", tool));
@@ -451,7 +503,9 @@ fn as_admin(cmd: &str) -> Result<(), String> {
     let (ok, text) = output(quiet("pkexec").args(["sh", "-c", cmd])).ok_or("The password prompt did not open")?;
     match ok {
         true => Ok(()),
-        false if text.contains("Not authorized") || text.contains("dismissed") || text.trim().is_empty() => Err("The password prompt was closed; nothing was changed".into()),
+        false if text.contains("Not authorized") || text.contains("dismissed") || text.trim().is_empty() => {
+            Err("The password prompt was closed; nothing was changed".into())
+        }
         false => Err(last_line(&text)),
     }
 }
@@ -463,7 +517,9 @@ fn open_firewall() -> Result<String, String> {
     let kind = check_firewall()["kind"].as_str().unwrap_or("").to_string();
     match kind.as_str() {
         "ufw" => as_admin(&format!("ufw allow {}/tcp comment Githost && ufw allow {}/udp comment Githost", tcp, udp))?,
-        "firewalld" => as_admin(&format!("firewall-cmd --permanent --add-port={}/tcp --add-port={}/udp && firewall-cmd --reload", tcp, udp))?,
+        "firewalld" => {
+            as_admin(&format!("firewall-cmd --permanent --add-port={}/tcp --add-port={}/udp && firewall-cmd --reload", tcp, udp))?
+        }
         _ => return Ok("No firewall here needs changing".into()),
     }
     Ok("The other laptops can reach this one now".into())

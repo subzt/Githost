@@ -4,6 +4,7 @@
 //! the same, move their branch to that commit without touching a file (`git reset --mixed`): the
 //! newest move wins, and a laptop with commits the others lack is never moved.
 
+use crate::Lk;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::Ordering::SeqCst;
@@ -53,7 +54,11 @@ pub fn git(dir: &Path, args: &[&str], interactive: bool) -> Result<String, Strin
 
 /// This laptop's git name: the one a shared folder's repository commits with, else the global one.
 pub fn handle() -> String {
-    let local = app().all().iter().filter(|f| f.root.join(".git").exists()).find_map(|f| git(&f.root, &["config", "user.name"], false).ok().filter(|n| !n.is_empty()));
+    let local = app()
+        .all()
+        .iter()
+        .filter(|f| f.root.join(".git").exists())
+        .find_map(|f| git(&f.root, &["config", "user.name"], false).ok().filter(|n| !n.is_empty()));
     local.or_else(|| git(Path::new("."), &["config", "--global", "user.name"], false).ok()).unwrap_or_default()
 }
 
@@ -121,14 +126,16 @@ pub fn run(f: Arc<Folder>) {
         settle_config(&f.root);
     }
     while !f.gone() {
-        refresh(&f);
-        let st = f.git.lock().unwrap().clone();
-        if st.repo && !st.remote.is_empty() && now_ms() - last_fetch > 120_000 && !f.git_busy.load(SeqCst) {
-            last_fetch = now_ms();
-            if git(&f.root, &["fetch", "--quiet", "origin"], false).is_ok() {
-                refresh(&f);
+        crate::guarded("git", || {
+            refresh(&f);
+            let st = f.git.lk().clone();
+            if st.repo && !st.remote.is_empty() && now_ms() - last_fetch > 120_000 && !f.git_busy.load(SeqCst) {
+                last_fetch = now_ms();
+                if git(&f.root, &["fetch", "--quiet", "origin"], false).is_ok() {
+                    refresh(&f);
+                }
             }
-        }
+        });
         std::thread::sleep(Duration::from_secs(3));
     }
 }
@@ -140,58 +147,66 @@ pub fn refresh(f: &Folder) {
     let no_git = branch.as_ref().is_err_and(|e| e.starts_with("Git is not installed"));
     let get = |args: &[&str]| if repo && !no_git { git(dir, args, false).unwrap_or_default() } else { String::new() };
     let (head, remote) = (get(&["rev-parse", "-q", "--verify", "HEAD"]), get(&["remote", "get-url", "origin"]));
-    let counts: Vec<u32> = get(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]).split_whitespace().filter_map(|x| x.parse().ok()).collect();
+    let counts: Vec<u32> =
+        get(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]).split_whitespace().filter_map(|x| x.parse().ok()).collect();
     if let [0, _] = counts[..] {
         // A commit made or pulled outside this app, once on GitHub, is a move the others follow.
-        let mut ix = f.idx.lock().unwrap();
+        let mut ix = f.idx.lk();
         if !head.is_empty() && head != ix.git_head {
             (ix.git_at, ix.git_head, ix.dirty) = (now_ms(), head.clone(), true);
         }
     }
-    let mut g = f.git.lock().unwrap();
+    let mut g = f.git.lk();
     (g.repo, g.no_git, g.branch, g.head, g.remote) = (repo, no_git, branch.unwrap_or_default(), head, remote);
     (g.ahead, g.behind) = (counts.first().copied().unwrap_or(0), counts.get(1).copied().unwrap_or(0));
 }
 
 /// What other laptops are told about this folder's repository.
 pub fn for_peers(f: &Folder) -> Value {
-    let g = f.git.lock().unwrap().clone();
+    let g = f.git.lk().clone();
     if !g.repo || g.remote.is_empty() {
         return Value::Null;
     }
-    json!({"remote": g.remote, "branch": g.branch, "head": g.head, "at": f.idx.lock().unwrap().git_at})
+    json!({"remote": g.remote, "branch": g.branch, "head": g.head, "at": f.idx.lk().git_at})
 }
 
 /// Another laptop said where its repository is: offer it, connect to it, or follow its commit.
 pub fn from_peer(f: &Folder, p: &Peer, g: &Value) {
     let s = |k: &str| g[k].as_str().unwrap_or("").to_string();
     let (remote, branch, head, at) = (s("remote"), s("branch"), s("head"), g["at"].as_u64().unwrap_or(0));
-    let mine = f.git.lock().unwrap().clone();
+    let mine = f.git.lk().clone();
     let Some(fa) = app().folder(&f.id).filter(|_| !remote.is_empty() && !mine.no_git && !f.git_busy.load(SeqCst)) else { return };
     if !mine.repo {
-        let ready = f.st.lock().unwrap().synced_with.contains_key(&p.id) && f.idx.lock().unwrap().files_and_bytes().0 > 0;
-        let mut gm = f.git.lock().unwrap();
+        let ready = f.st.lk().synced_with.contains_key(&p.id) && f.idx.lk().files_and_bytes().0 > 0;
+        let mut gm = f.git.lk();
         gm.suggest = remote.clone();
         if ready && now_ms() - gm.connect_tried > 600_000 {
             gm.connect_tried = now_ms();
             std::thread::spawn(move || match connect(&fa, &remote, false) {
                 Ok(_) => log!("{}: connected to {} as the others are", fa.name(), remote),
-                Err(e) => fa.git.lock().unwrap().error = e,
+                Err(e) => fa.git.lk().error = e,
             });
         }
         return;
     }
-    let same = |a: &str| a.trim().to_ascii_lowercase().trim_end_matches('/').trim_end_matches(".git").replace("git@github.com:", "github.com/").replace("https://", "");
+    let same = |a: &str| {
+        a.trim()
+            .to_ascii_lowercase()
+            .trim_end_matches('/')
+            .trim_end_matches(".git")
+            .replace("git@github.com:", "github.com/")
+            .replace("https://", "")
+    };
     if same(&mine.remote) != same(&remote) || head.is_empty() {
         return;
     }
-    let mut ix = f.idx.lock().unwrap();
+    let mut ix = f.idx.lk();
     if head == mine.head && at > ix.git_at {
         (ix.git_at, ix.git_head, ix.dirty) = (at, head, true);
     } else if head != mine.head && at > ix.git_at {
         std::thread::spawn(move || {
             if let Err(e) = follow(&fa, &head, &branch, at) {
-                fa.git.lock().unwrap().error = e;
+                fa.git.lk().error = e;
             }
         });
     }
@@ -204,7 +219,7 @@ fn follow(f: &Folder, head: &str, branch: &str, at: u64) -> Result<(), String> {
         git(dir, &["fetch", "--quiet", "origin"], false)?;
         git(dir, &["cat-file", "-e", &target], false).map_err(|_| "The newest commit is not on GitHub yet")?;
     }
-    let cur = f.git.lock().unwrap().clone();
+    let cur = f.git.lk().clone();
     if !cur.head.is_empty() && git(dir, &["merge-base", "--is-ancestor", &cur.head, head], false).is_err() {
         return Err("This laptop has commits the others do not have; push or pull them first".into());
     }
@@ -221,9 +236,9 @@ fn follow(f: &Folder, head: &str, branch: &str, at: u64) -> Result<(), String> {
 /// The commit moved here: the others follow it when `at` is newer than theirs.
 fn moved(f: &Folder, at: u64) {
     refresh(f);
-    let head = f.git.lock().unwrap().head.clone();
-    f.git.lock().unwrap().error.clear();
-    let mut ix = f.idx.lock().unwrap();
+    let head = f.git.lk().head.clone();
+    f.git.lk().error.clear();
+    let mut ix = f.idx.lk();
     (ix.git_at, ix.git_head, ix.dirty) = (at, head, true);
     f.save(&mut ix);
 }
@@ -237,7 +252,7 @@ pub fn connect(f: &Folder, url: &str, interactive: bool) -> Result<String, Strin
     // Nothing here and nothing on the other laptops either: the repository's files come in (and from
     // here go to the others). Otherwise the files that are here stay and only the history comes.
     let empty = std::fs::read_dir(dir).map_or(true, |rd| rd.flatten().all(|e| e.file_name() == crate::sync::SCRATCH));
-    let take_files = empty && f.idx.lock().unwrap().files_and_bytes().0 == 0;
+    let take_files = empty && f.idx.lk().files_and_bytes().0 == 0;
     if dir.join(".git").exists() {
         settle_config(dir);
         let verb = if git(dir, &["remote", "get-url", "origin"], false).is_ok() { "set-url" } else { "add" };
@@ -310,7 +325,13 @@ pub fn commit(f: &Folder, message: &str) -> Result<String, String> {
         ("", n) => format!("Update {}, {} and {} more", files[0], files[1], n - 2),
         (m, _) => m.to_string(),
     };
-    git(dir, &["commit", "--quiet", "-m", &msg], false).map_err(|e| if e.contains("tell me who you are") { "Set your name and email for commits first".into() } else { e })?;
+    git(dir, &["commit", "--quiet", "-m", &msg], false).map_err(|e| {
+        if e.contains("tell me who you are") {
+            "Set your name and email for commits first".into()
+        } else {
+            e
+        }
+    })?;
     if git(dir, &["remote", "get-url", "origin"], false).is_err() {
         refresh(f);
         return Ok("Committed on this laptop".into());
@@ -337,7 +358,7 @@ pub fn set_identity(f: &Folder, name: &str, email: &str) -> Result<String, Strin
 
 /// The state for the window, with the files changed since the last commit and who changed each.
 pub fn status(f: &Folder) -> Value {
-    let g = f.git.lock().unwrap().clone();
+    let g = f.git.lk().clone();
     let mut changes = Vec::new();
     let out = if g.repo { git(&f.root, &["status", "--porcelain=v1", "-z", "-uall"], false).unwrap_or_default() } else { String::new() };
     let mut items = out.split('\0');
@@ -347,14 +368,19 @@ pub fn status(f: &Folder) -> Value {
         if xy.starts_with(['R', 'C']) {
             items.next(); // the old name
         }
-        let kind = ["new", "deleted", "renamed", "edited"][[xy.contains(['?', 'A']), xy.contains('D'), xy.contains('R'), true].iter().position(|&b| b).unwrap()];
-        let by = f.idx.lock().unwrap().entries.get(path).map(|e| app().name_of(&e.by)).unwrap_or_default();
+        let kind = ["new", "deleted", "renamed", "edited"]
+            [[xy.contains(['?', 'A']), xy.contains('D'), xy.contains('R'), true].iter().position(|&b| b).unwrap()];
+        let by = f.idx.lk().entries.get(path).map(|e| app().name_of(&e.by)).unwrap_or_default();
         changes.push(json!({"path": path, "kind": kind, "by": by}));
     }
     // Lines added and removed since the last commit (from the empty tree when there is none yet);
     // a file git does not know yet counts all its lines as added. None for a binary file.
     let base = if g.head.is_empty() { "4b825dc642cb6eb9a060e54bf8d69288fbee4904" } else { "HEAD" };
-    let numstat = if changes.is_empty() { String::new() } else { git(&f.root, &["diff", base, "--numstat", "--no-renames"], false).unwrap_or_default() };
+    let numstat = if changes.is_empty() {
+        String::new()
+    } else {
+        git(&f.root, &["diff", base, "--numstat", "--no-renames"], false).unwrap_or_default()
+    };
     let nums: std::collections::HashMap<&str, (Option<u64>, Option<u64>)> = numstat
         .lines()
         .filter_map(|l| {
@@ -366,7 +392,9 @@ pub fn status(f: &Folder) -> Value {
     for c in changes.iter_mut() {
         let path = c["path"].as_str().unwrap_or("").to_string();
         let (a, d) = nums.get(path.as_str()).copied().unwrap_or_else(|| match std::fs::read(crate::folder_path(&f.root, &path)) {
-            Ok(b) if b.len() < 4 << 20 && !b.contains(&0) => (Some(b.iter().filter(|&&c| c == b'\n').count() as u64 + u64::from(!b.ends_with(b"\n") && !b.is_empty())), Some(0)),
+            Ok(b) if b.len() < 4 << 20 && !b.contains(&0) => {
+                (Some(b.iter().filter(|&&c| c == b'\n').count() as u64 + u64::from(!b.ends_with(b"\n") && !b.is_empty())), Some(0))
+            }
             _ => (None, None),
         });
         (c["added"], c["removed"]) = (json!(a), json!(d));
@@ -381,10 +409,14 @@ pub fn status(f: &Folder) -> Value {
 }
 
 pub fn log(f: &Folder) -> Value {
-    let g = f.git.lock().unwrap().clone();
+    let g = f.git.lk().clone();
     // Every commit with its size ("3 files changed, 10 insertions(+), 2 deletions(-)"), so each
     // person's totals cover the whole history; the newest 300 are listed.
-    let out = if g.head.is_empty() { String::new() } else { git(&f.root, &["log", "--shortstat", "--format=%x1e%H%x1f%an%x1f%at%x1f%s"], false).unwrap_or_default() };
+    let out = if g.head.is_empty() {
+        String::new()
+    } else {
+        git(&f.root, &["log", "--shortstat", "--format=%x1e%H%x1f%an%x1f%at%x1f%s"], false).unwrap_or_default()
+    };
     let mut people: Vec<(String, u64, u64, u64)> = Vec::new();
     let mut commits = Vec::new();
     for (i, rec) in out.split('\x1e').filter(|r| !r.trim().is_empty()).enumerate() {
@@ -393,7 +425,9 @@ pub fn log(f: &Folder) -> Value {
         if p.len() != 4 {
             continue;
         }
-        let count = |word: &str| stat.split(',').find(|s| s.contains(word)).and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
+        let count = |word: &str| {
+            stat.split(',').find(|s| s.contains(word)).and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0)
+        };
         let (files, added, removed) = (count("file"), count("insertion"), count("deletion"));
         match people.iter_mut().find(|x| x.0 == p[1]) {
             Some(x) => (x.1, x.2, x.3) = (x.1 + 1, x.2 + added, x.3 + removed),

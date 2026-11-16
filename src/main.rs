@@ -100,7 +100,9 @@ pub fn url_decode(s: &str) -> String {
 }
 
 pub fn url_encode(s: &str) -> String {
-    s.bytes().map(|c| if c.is_ascii_alphanumeric() || b"-_.~/".contains(&c) { (c as char).to_string() } else { format!("%{:02X}", c) }).collect()
+    s.bytes()
+        .map(|c| if c.is_ascii_alphanumeric() || b"-_.~/".contains(&c) { (c as char).to_string() } else { format!("%{:02X}", c) })
+        .collect()
 }
 
 /// A command that never flashes a console window on Windows (git and gh found even where PATH
@@ -113,12 +115,34 @@ pub fn quiet(program: &str) -> Command {
     c
 }
 
+/// A lock that is still usable after a thread crashed while holding it: what it guards here is
+/// plain state that the next look at the folder puts right, and one part crashing must not stop
+/// the rest of the app.
+pub trait Lk<T> {
+    fn lk(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> Lk<T> for Mutex<T> {
+    fn lk(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Runs one round of a background loop; a crash in it is logged and the loop goes on.
+pub fn guarded(what: &str, round: impl FnOnce()) -> bool {
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(round)).is_ok();
+    if !ok {
+        log_line(&format!("{}: crashed; carrying on", what));
+    }
+    ok
+}
+
 static LOG: Mutex<Option<File>> = Mutex::new(None);
 
 pub fn log_line(s: &str) {
     let line = format!("{} {}\n", now_ms(), s);
     eprint!("{}", line);
-    if let Some(f) = LOG.lock().unwrap().as_mut() {
+    if let Some(f) = LOG.lk().as_mut() {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -156,7 +180,8 @@ fn main() {
     let disc_send = arg("--disc-send").map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or(vec![disc]);
     let window = !args.iter().any(|a| a == "--no-window");
     let _ = fs::create_dir_all(&data);
-    *LOG.lock().unwrap() = fs::OpenOptions::new().create(true).append(true).open(data.join("log.txt")).ok();
+    std::panic::set_hook(Box::new(|info| log_line(&format!("crash: {}", info))));
+    *LOG.lk() = fs::OpenOptions::new().create(true).append(true).open(data.join("log.txt")).ok();
 
     let Ok(listener) = std::net::TcpListener::bind(("0.0.0.0", port)) else {
         // Already running: show its window.
@@ -181,7 +206,7 @@ fn main() {
     }
     std::thread::spawn(|| loop {
         let h = git::handle();
-        *store::app().handle.lock().unwrap() = h;
+        *store::app().handle.lk() = h;
         std::thread::sleep(Duration::from_secs(10));
     });
     net::start();
@@ -189,4 +214,24 @@ fn main() {
         api::open_window(port);
     }
     net::serve(listener, api::handle);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crash_does_not_stop_the_rest() {
+        let m = std::sync::Arc::new(Mutex::new(1));
+        let m2 = m.clone();
+        // A round that crashes while holding a lock: the loop carries on, and the lock still opens.
+        assert!(!guarded("test", move || {
+            let _held = m2.lk();
+            panic!("on purpose");
+        }));
+        assert!(m.is_poisoned());
+        *m.lk() += 1;
+        assert_eq!(*m.lk(), 2);
+        assert!(guarded("test", || {}));
+    }
 }
