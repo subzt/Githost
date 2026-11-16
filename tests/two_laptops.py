@@ -70,7 +70,7 @@ def settle(secs=45):
 
 
 def write(path, text):
-    with open(path, "w", newline="") as f:
+    with open(path, "w", newline="", encoding="utf-8") as f:
         f.write(text)
 
 
@@ -295,7 +295,7 @@ try:
     check("and it is in sync again", bool(t) and "after.txt" in t)
 except Exception as e:  # noqa: BLE001
     failures.append(f"stopped early: {e!r}")
-    print("FAIL  stopped early:", repr(e))
+    print("FAIL  stopped early:", ascii(e))
 finally:
     for name in list(procs):
         stop(name)
