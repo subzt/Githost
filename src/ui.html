@@ -727,9 +727,8 @@ function startupHelp() {
   document.querySelectorAll('[data-do]').forEach(b => b.disabled = true);
   main.innerHTML = `<div class="hello startup" role="alert"><h1>${localPage ? 'Cannot connect to Githost' : 'Open Githost to get started'}</h1>
     <p>${localPage ? 'Run <strong>githost.exe</strong> on this laptop to reconnect. This page will try again automatically.' : 'This HTML file is only the interface. Run <strong>githost.exe</strong> on this laptop; it opens the app and lets you choose folders.'}</p>
-    <p>Download <strong>githost.exe</strong> from <strong>Assets</strong> on the release page. The source code ZIP contains the code to build the app.</p>
-    <div class="pill"><a class="btn" href="https://github.com/Subalzt/Githost/releases/latest" target="_blank" rel="noopener noreferrer">Download for Windows</a>
-      ${localPage ? '<button class="btn ghost" id="retry">Try again</button>' : '<a class="btn ghost" href="http://127.0.0.1:47800/">Open running app</a>'}</div>
+    <p>Download <strong>githost.exe</strong> from the release page (its address is still to be set). The source code ZIP contains the code to build the app.</p>
+    <div class="pill">${localPage ? '<button class="btn ghost" id="retry">Try again</button>' : '<a class="btn ghost" href="http://127.0.0.1:47800/">Open running app</a>'}</div>
     <p style="margin-top:26px">Building from source? Run <code>cargo run --release</code> in the project folder.</p></div>`;
   $('#retry')?.addEventListener('click', () => tick());
 }

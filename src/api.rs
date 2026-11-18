@@ -30,7 +30,7 @@ pub fn handle(req: &Req) -> Resp {
     let c = || app().cfg();
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => return Resp::Page(include_str!("ui.html")),
-        ("GET", "/api/ping") => return Resp::Json(200, json!({"app": APP_TAG})),
+        ("GET", "/api/ping") => return Resp::Json(200, json!({"app": APP_TAG, "version": env!("CARGO_PKG_VERSION")})),
         ("GET", "/api/state") => return Resp::Json(200, state()),
         ("GET", "/api/setup") => return Resp::Json(200, crate::setup::state()),
         ("POST", "/api/setup/fix") => return done(crate::setup::fix(&s("what"))),

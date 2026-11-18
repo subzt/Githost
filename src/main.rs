@@ -227,6 +227,47 @@ fn command(args: &[String]) -> ! {
     }
 }
 
+/// The numbers in a version like "0.9.2", for telling which of two is newer.
+fn version_numbers(v: &str) -> Vec<u32> {
+    v.split('.').map(|n| n.parse().unwrap_or(0)).collect()
+}
+
+/// Takes the port for this copy. When another Githost already has it: an older one is asked to
+/// quit so this newer one can take over; otherwise its window is shown and this copy ends.
+fn take_port(port: u16, data: &Path, disc: u16, disc_send: &[u16], window: bool) -> Option<std::net::TcpListener> {
+    let bind = || std::net::TcpListener::bind(("0.0.0.0", port));
+    if let Ok(l) = bind() {
+        return Some(l);
+    }
+    let ping = net::request("GET", ([127, 0, 0, 1], port).into(), "/api/ping", &[], Duration::from_secs(2)).and_then(|r| r.json());
+    let Ok(ping) = ping else {
+        log!("port {} is taken by another program", port);
+        return None;
+    };
+    if ping["app"] != net::APP_TAG {
+        log!("port {} is taken by another program", port);
+        return None;
+    }
+    // A copy from before versions were reported has none, which counts as older.
+    let running = ping["version"].as_str().unwrap_or("0");
+    if version_numbers(running) < version_numbers(env!("CARGO_PKG_VERSION")) {
+        log!("Githost {} is running; asking it to quit so {} can start", running, env!("CARGO_PKG_VERSION"));
+        let _ = net::post_local(port, "/api/quit", &serde_json::json!({}));
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(200));
+            if let Ok(l) = bind() {
+                return Some(l);
+            }
+        }
+        log!("the older Githost did not quit");
+    }
+    if window {
+        store::init(data.to_path_buf(), port, disc, disc_send.to_vec());
+        api::open_window(port);
+    }
+    None
+}
+
 fn main() {
     // --data DIR, --port N, --disc N, --disc-send N,N (to run two on one laptop), --no-window
     let args: Vec<String> = std::env::args().collect();
@@ -247,17 +288,7 @@ fn main() {
     std::panic::set_hook(Box::new(|info| log_line(&format!("crash: {}", info))));
     *LOG.lk() = fs::OpenOptions::new().create(true).append(true).open(data.join("log.txt")).ok();
 
-    let Ok(listener) = std::net::TcpListener::bind(("0.0.0.0", port)) else {
-        // Already running: show its window.
-        let ping = net::request("GET", ([127, 0, 0, 1], port).into(), "/api/ping", &[], Duration::from_secs(2)).and_then(|r| r.json());
-        if ping.map(|v| v["app"] == net::APP_TAG).unwrap_or(false) {
-            if window {
-                store::init(data, port, disc, disc_send);
-                api::open_window(port);
-            }
-        } else {
-            log!("port {} is taken by another program", port);
-        }
+    let Some(listener) = take_port(port, &data, disc, &disc_send, window) else {
         return;
     };
     let usual_place = arg("--data").is_none();
