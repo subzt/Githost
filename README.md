@@ -26,7 +26,7 @@ between, and a GitHub repository behind each one that anyone commits to with one
 
 ## Getting started
 
-1. Open the releases page (TODO: the download address, once Githost has a new home) and download, under
+1. Open the [latest release](https://github.com/subzt/Githost/releases/latest) and download, under
    **Assets**:
    - Windows: **githost.exe** (or extract it from **githost-windows-x64.zip**) and run it.
    - Linux: **githost-linux-x64.tar.gz**, extract it, and run `./githost` from the `githost` folder
